@@ -68,6 +68,17 @@ pub use rostered_lifecycle::{
 };
 pub use stream::{NegotiatedMtu, SocketOpen};
 
+/// Deterministic production-boundary drivers for SDK integration tests.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+    pub use crate::automatic_carrier::{
+        AutomaticBtleCarrierTestDriver, AutomaticBtleCarrierTestRequest,
+        automatic_carrier_test_channel,
+    };
+    pub use crate::rostered_lifecycle::{LinuxSupervisorTestTerminal, controlled_linux_supervisor};
+}
+
 #[cfg(test)]
 #[allow(deprecated)]
 mod compatibility_tests {

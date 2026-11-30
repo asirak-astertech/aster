@@ -8,6 +8,9 @@ license.workspace = true
 publish = false
 autobins = false
 
+[features]
+test-support = []
+
 [[bin]]
 name = "aster-btle-ring1"
 path = "src/bin/aster-btle-ring1.rs"

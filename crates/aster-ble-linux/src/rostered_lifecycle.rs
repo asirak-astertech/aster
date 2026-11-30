@@ -948,6 +948,61 @@ pub struct LinuxRosteredBtleSupervisor {
 #[deprecated(note = "use LinuxRosteredBtleSupervisor")]
 pub type LinuxRosteredBtleEventSupervisor = LinuxRosteredBtleSupervisor;
 
+/// Completion control for a deterministic production supervisor owner.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub struct LinuxSupervisorTestTerminal {
+    terminal: oneshot::Sender<Result<(), SupervisorError>>,
+}
+
+#[cfg(feature = "test-support")]
+impl LinuxSupervisorTestTerminal {
+    /// Finishes the controlled production supervisor task.
+    pub fn finish(self, result: Result<(), SupervisorError>) -> Result<(), ()> {
+        self.terminal.send(result).map_err(|_| ())
+    }
+}
+
+/// Creates a production supervisor owner whose task has a controlled terminal.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn controlled_linux_supervisor() -> (
+    LinuxRosteredBtleSupervisor,
+    watch::Receiver<crate::BtleCurrentStatus>,
+    LinuxSupervisorTestTerminal,
+) {
+    let initial_status = crate::BtleCurrentStatus::Unavailable {
+        reason: crate::AvailabilityReason::BluezUnavailable,
+        support: crate::BtleSupport::NotEvaluated,
+    };
+    let (output, status) = crate::BtleOperatorOutput::current_status(initial_status);
+    let initial = crate::BtleAvailability::Unavailable(crate::AvailabilityReason::BluezUnavailable);
+    let (_availability_updates, availability) = watch::channel(initial);
+    let (completion_updates, completion) = watch::channel(false);
+    let (terminal, terminal_result) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _completion = CompletionOnDrop(completion_updates);
+        terminal_result
+            .await
+            .unwrap_or(Err(SupervisorError::TaskStopped))
+    });
+    (
+        LinuxRosteredBtleSupervisor {
+            availability,
+            completion,
+            cancellation: LifecycleCancellation::new(),
+            platform_owner: Arc::new(PlatformOwner::default()),
+            output,
+            failure_park: None,
+            legacy_event_custody: None,
+            task: Some(task),
+            abort_on_unconfirmed_cleanup: true,
+        },
+        status,
+        LinuxSupervisorTestTerminal { terminal },
+    )
+}
+
 trait PlatformOwnerLoss: Send + Sync {
     fn force(&self);
 }

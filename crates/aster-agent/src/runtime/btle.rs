@@ -1484,6 +1484,226 @@ impl fmt::Debug for BtleRuntimeStartup {
 mod tests {
     use super::*;
 
+    #[cfg(all(
+        target_os = "linux",
+        feature = "systemd-provider",
+        feature = "sdk-test-support"
+    ))]
+    mod production_boundary {
+        use super::*;
+        use aster_node::{
+            AutomaticEventAttemptOutcome, ContactDisposition, ContactOutcome, ContactReason,
+        };
+
+        const PEER: aster_mesh::NodeId = [0xaa; 32];
+
+        struct Harness {
+            state: std::path::PathBuf,
+            node: RunningNode,
+            automatic: RunningAutomaticEventTransportHandle,
+            coordinator: automatic_coordinator::AutomaticEventCoordinator,
+            driver: aster_ble_linux::test_support::AutomaticBtleCarrierTestDriver,
+        }
+
+        impl Harness {
+            async fn start(label: &str) -> Self {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let state = std::env::temp_dir().join(format!(
+                    "aster-btle-{label}-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                std::fs::create_dir_all(&state).expect("test state root");
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+                    .expect("owner-only test state root");
+                let mission = aster_node::mission::UnprotectedReferenceMission::from_bytes(
+                    include_bytes!(
+                        "../../../../bindings/testdata/non-production-provisioning.bundle"
+                    )
+                    .to_vec(),
+                )
+                .expect("test mission");
+                let node = aster_node::start_transport_neutral_node(
+                    aster_node::TransportNeutralNodeConfig {
+                        state: state.clone(),
+                        mission,
+                        mutable_interests: aster_node::MutableSourceInterests::default(),
+                        sync_interval: Duration::from_secs(60),
+                        run_for: None,
+                        application: aster_node::NodeApplication::Relay,
+                    },
+                )
+                .await
+                .expect("transport-neutral node");
+                let automatic = node.automatic_event_transports();
+                let registration = automatic
+                    .register_paired(EventAdapterSnapshot::new(
+                        EventTransportKind::BLE_L2CAP_V1,
+                        automatic_coordinator::INITIAL_EVENT_AVAILABILITY_EPOCH,
+                        EventAdapterState::Unavailable,
+                        true,
+                        100,
+                    ))
+                    .expect("paired BTLE registration");
+                automatic
+                    .replace_eligibility(vec![EventPeerEligibility::provisioned_exact_peer(
+                        node.selected_events().mission_authority(),
+                        PEER,
+                        EventTransportKind::BLE_L2CAP_V1,
+                        true,
+                        1,
+                        0,
+                        None,
+                    )])
+                    .expect("exact BTLE peer eligibility");
+                let (driver, port) = aster_ble_linux::test_support::automatic_carrier_test_channel(
+                    aster_ble_linux::BtleAvailability::Unavailable(
+                        aster_ble_linux::AvailabilityReason::BluezUnavailable,
+                    ),
+                );
+                let coordinator = automatic_coordinator::AutomaticEventCoordinator::start(
+                    port,
+                    node.ordered_event_contacts(),
+                    registration,
+                    node.selected_events().mission_authority(),
+                    PEER,
+                    true,
+                )
+                .expect("production automatic coordinator");
+                Self {
+                    state,
+                    node,
+                    automatic,
+                    coordinator,
+                    driver,
+                }
+            }
+
+            async fn stop(self) {
+                self.coordinator
+                    .shutdown()
+                    .await
+                    .expect("coordinator shutdown");
+                self.node.shutdown().await.expect("test node shutdown");
+                std::fs::remove_dir_all(self.state).expect("test state cleanup");
+            }
+
+            fn publish_available(&self) {
+                self.driver
+                    .publish_readiness(aster_ble_linux::BtleAvailability::Available)
+                    .expect("publish carrier available");
+            }
+
+            fn spawn_attempt(&self) -> tokio::task::JoinHandle<AutomaticEventAttemptOutcome> {
+                let automatic = self.automatic.clone();
+                tokio::spawn(async move { automatic.run_peer_attempt(PEER).await })
+            }
+        }
+
+        #[tokio::test]
+        async fn production_linux_owner_waits_for_linux_after_coordinator_terminal() {
+            let Harness {
+                state,
+                node,
+                coordinator,
+                driver,
+                ..
+            } = Harness::start("combined-owner").await;
+            let mut coordinator_completion = coordinator.completion();
+            let (supervisor, status, terminal) =
+                aster_ble_linux::test_support::controlled_linux_supervisor();
+            let owner = LinuxAutomaticBtleRuntimeOwner::start(supervisor, status, coordinator);
+            let mut owner_completion = owner.completion();
+
+            drop(driver);
+            coordinator_completion.changed().await.unwrap();
+            assert!(*coordinator_completion.borrow_and_update());
+            assert!(!*owner_completion.borrow_and_update());
+
+            terminal.finish(Ok(())).expect("finish Linux supervisor");
+            owner_completion.changed().await.unwrap();
+            assert!(*owner_completion.borrow_and_update());
+            Box::new(owner).join().await.expect("combined owner join");
+            node.shutdown().await.expect("test node shutdown");
+            std::fs::remove_dir_all(state).expect("test state cleanup");
+        }
+
+        async fn open_failure(owner_proven: bool) -> ContactOutcome {
+            let mut harness = Harness::start(if owner_proven {
+                "owner-unavailable"
+            } else {
+                "ambiguous-unavailable"
+            })
+            .await;
+            harness.publish_available();
+            let attempt = harness.spawn_attempt();
+            let request = harness
+                .driver
+                .recv_outbound()
+                .await
+                .expect("production outbound request");
+            if owner_proven {
+                request.fail_owner_unavailable()
+            } else {
+                request.fail_ambiguous_unavailable()
+            }
+            .expect("deliver open failure");
+            let AutomaticEventAttemptOutcome::Completed(Err(outcome)) = attempt.await.unwrap()
+            else {
+                panic!("carrier failure must complete the Event attempt");
+            };
+            harness.stop().await;
+            outcome
+        }
+
+        #[tokio::test]
+        async fn production_coordinator_maps_ambiguous_unavailable_to_retry_later() {
+            let outcome = open_failure(false).await;
+            assert_eq!(outcome.disposition(), ContactDisposition::RetryLater);
+            assert_eq!(outcome.reason(), ContactReason::TransportInterrupted);
+            assert!(!outcome.permits_reselection());
+        }
+
+        #[tokio::test]
+        async fn production_coordinator_maps_owner_absence_to_reselect() {
+            let outcome = open_failure(true).await;
+            assert_eq!(outcome.disposition(), ContactDisposition::Reselect);
+            assert!(outcome.permits_reselection());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn production_coordinator_cancellation_drains_linux_five_second_cleanup() {
+            let mut harness = Harness::start("bounded-cancellation").await;
+            harness.publish_available();
+            let attempt = harness.spawn_attempt();
+            let request = harness
+                .driver
+                .recv_outbound()
+                .await
+                .expect("production outbound request");
+            let linux_cleanup = tokio::spawn(async move {
+                request.wait_cancelled().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                request.fail_owner_unavailable().unwrap();
+            });
+
+            harness.coordinator.cancel();
+            let shutdown = tokio::spawn(async move { harness.coordinator.shutdown().await });
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(5)).await;
+            shutdown.await.unwrap().expect("cleanup within Linux bound");
+            linux_cleanup.await.unwrap();
+            let AutomaticEventAttemptOutcome::Completed(Err(outcome)) = attempt.await.unwrap()
+            else {
+                panic!("coordinator cancellation must complete the Event attempt");
+            };
+            assert_eq!(outcome.disposition(), ContactDisposition::Cancelled);
+            harness.node.shutdown().await.expect("test node shutdown");
+            std::fs::remove_dir_all(harness.state).expect("test state cleanup");
+        }
+    }
+
     #[cfg(all(target_os = "linux", feature = "systemd-provider"))]
     #[tokio::test]
     async fn status_consumer_emits_initial_and_latest_then_joins_on_stop() {

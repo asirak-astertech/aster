@@ -851,7 +851,7 @@ impl ValidatedAutomaticRosteredSupervisorConfig {
             discovery: RosteredDiscoveryStorage::Automatic(self.discovery.clone()),
             mission: RosteredMissionContext::AutomaticCarrier,
             role: self.role,
-            contact_cadence: self.contact_cadence,
+            contact_cadence: Duration::ZERO,
             contact_limits: self.contact_limits,
         })
     }
@@ -1122,6 +1122,25 @@ mod tests {
             assert_eq!(validated.local_mission_authority_id(), [0x33; 32]);
             assert_eq!(validated.peer_mission_id(), [0x22; 32]);
             assert_eq!(validated.contact_cadence(), Duration::from_secs(60));
+        }
+
+        #[test]
+        fn automatic_compatibility_cadence_is_inert_inside_linux_epoch() {
+            let validated = automatic_rostered([0x11; 32], [0x33; 32], [0x22; 32])
+                .validate()
+                .unwrap();
+            let epoch = validated
+                .for_controller(
+                    "hci7".to_owned(),
+                    address("02:00:00:00:00:01"),
+                    AddressType::LeRandom,
+                    1,
+                    crate::LifecycleCancellation::new().observer(),
+                )
+                .unwrap();
+
+            assert_eq!(validated.contact_cadence(), Duration::from_secs(60));
+            assert_eq!(epoch.contact_cadence(), Duration::ZERO);
         }
 
         #[test]

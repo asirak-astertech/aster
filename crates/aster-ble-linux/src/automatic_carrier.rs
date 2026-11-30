@@ -477,6 +477,78 @@ pub(crate) fn automatic_btle_carrier_channel(
     )
 }
 
+/// Deterministic owner-side driver for the real automatic carrier port.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub struct AutomaticBtleCarrierTestDriver {
+    backend: AutomaticBtleCarrierBackend,
+}
+
+/// One real outbound request issued through the automatic carrier port.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub struct AutomaticBtleCarrierTestRequest {
+    request: OutboundCarrierRequest,
+}
+
+/// Creates the production carrier channel with a deterministic owner driver.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn automatic_carrier_test_channel(
+    initial: BtleAvailability,
+) -> (AutomaticBtleCarrierTestDriver, AutomaticBtleCarrierPort) {
+    let (backend, port) = automatic_btle_carrier_channel(initial);
+    (AutomaticBtleCarrierTestDriver { backend }, port)
+}
+
+#[cfg(feature = "test-support")]
+impl AutomaticBtleCarrierTestDriver {
+    /// Publishes one readiness transition through the production monitor.
+    pub fn publish_readiness(&self, availability: BtleAvailability) -> Result<bool, &'static str> {
+        self.backend
+            .readiness
+            .publish(availability)
+            .map_err(|_| "carrier readiness receiver closed")
+    }
+
+    /// Waits for the next production outbound request.
+    pub async fn recv_outbound(&mut self) -> Option<AutomaticBtleCarrierTestRequest> {
+        self.backend
+            .recv_outbound()
+            .await
+            .map(|request| AutomaticBtleCarrierTestRequest { request })
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl AutomaticBtleCarrierTestRequest {
+    /// Waits until the production port cancellation reaches Linux ownership.
+    pub async fn wait_cancelled(&self) {
+        self.request.cancellation.cancelled().await;
+    }
+
+    /// Completes with ambiguous socket-style unavailability.
+    pub fn fail_ambiguous_unavailable(self) -> Result<(), ()> {
+        self.request
+            .complete_error(DriverError::new(
+                DriverErrorKind::Unavailable,
+                "test ambiguous socket unavailability",
+            ))
+            .then_some(())
+            .ok_or(())
+    }
+
+    /// Completes with carrier-owner-proven adapter/epoch absence.
+    pub fn fail_owner_unavailable(self) -> Result<(), ()> {
+        self.request
+            .complete_error(DriverError::owner_unavailable(
+                "test carrier owner unavailable",
+            ))
+            .then_some(())
+            .ok_or(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
