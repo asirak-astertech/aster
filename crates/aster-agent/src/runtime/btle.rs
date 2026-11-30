@@ -334,6 +334,47 @@ impl BtleRuntimeStartup {
         Ok((startup, observed))
     }
 
+    /// Compatibility helper for deterministic supervisor-boundary tests.
+    #[cfg(all(
+        feature = "sdk-test-support",
+        feature = "systemd-provider",
+        target_os = "linux"
+    ))]
+    #[doc(hidden)]
+    #[deprecated(note = "use automatic_linux_with_test_owner")]
+    pub fn automatic_linux_with_test_supervisor<L, C, F>(
+        prepared: PreparedDiscoveryCredential<L, C>,
+        policy: ValidatedBtlePolicy,
+        state_root: &Path,
+        start_supervisor: F,
+    ) -> Result<
+        (
+            Self,
+            tokio::sync::oneshot::Receiver<RunningAutomaticEventTransportHandle>,
+        ),
+        BtleRuntimeOwnerError,
+    >
+    where
+        L: DiscoveryCredentialArtifactProvider + Send + 'static,
+        C: TrustedClock + Send + 'static,
+        F: FnOnce(
+                ValidatedAutomaticRosteredSupervisorConfig,
+                OrderedEventContactHandle,
+                EventAdapterRegistration,
+            ) -> Result<Box<dyn BtleRuntimeOwner>, BtleRuntimeOwnerError>
+            + Send
+            + 'static,
+    {
+        Self::automatic_linux_with_test_owner(
+            prepared,
+            policy,
+            state_root,
+            move |config, registration, contacts, _mission, _peer| {
+                start_supervisor(config, contacts, registration)
+            },
+        )
+    }
+
     /// Creates a test-only unavailable owner plus its real selector handle.
     #[cfg(feature = "sdk-test-support")]
     #[doc(hidden)]
@@ -423,7 +464,10 @@ impl BtleRuntimeStartup {
                         Duration::from_secs(8),
                     ),
                     discovery: RosteredDiscoveryConfig { credentials },
-                    role,
+                    local_mission_id: selected_events.identity(),
+                    local_mission_authority_id: selected_events.mission_authority(),
+                    peer_mission_id: policy.peer(),
+                    contact_cadence: schedule::EVENT_CONTACT_CADENCE,
                     contact_limits: ContactLimits {
                         maximum_frame_bytes: RING1_MAXIMUM_FRAME_BYTES,
                         maximum_exchange_bytes: RING1_MAXIMUM_EXCHANGE_BYTES,
@@ -1219,7 +1263,7 @@ impl LinuxAutomaticBtleRuntimeOwner {
         coordinator: automatic_coordinator::AutomaticEventCoordinator,
     ) -> Self {
         let (completion_updates, completion) = tokio::sync::watch::channel(false);
-        let completion_task = tokio::spawn(forward_first_completion(
+        let completion_task = tokio::spawn(forward_combined_completion(
             supervisor.completion(),
             coordinator.completion(),
             completion_updates,
@@ -1242,15 +1286,15 @@ impl LinuxAutomaticBtleRuntimeOwner {
 }
 
 #[cfg(all(feature = "systemd-provider", target_os = "linux"))]
-async fn forward_first_completion(
+async fn forward_combined_completion(
     mut supervisor: tokio::sync::watch::Receiver<bool>,
     mut coordinator: tokio::sync::watch::Receiver<bool>,
     completion: tokio::sync::watch::Sender<bool>,
 ) {
-    tokio::select! {
-        () = wait_for_runtime_completion(&mut supervisor) => {}
-        () = wait_for_runtime_completion(&mut coordinator) => {}
-    }
+    tokio::join!(
+        wait_for_runtime_completion(&mut supervisor),
+        wait_for_runtime_completion(&mut coordinator),
+    );
     completion.send_replace(true);
 }
 
@@ -1810,6 +1854,28 @@ mod tests {
             Box::new(owner).join().await,
             Err(BtleRuntimeOwnerError::RestartRequired)
         );
+    }
+
+    #[cfg(all(feature = "systemd-provider", target_os = "linux"))]
+    #[tokio::test]
+    async fn combined_linux_completion_waits_for_both_owned_components() {
+        let (supervisor_done, supervisor_completion) = tokio::sync::watch::channel(false);
+        let (coordinator_done, coordinator_completion) = tokio::sync::watch::channel(false);
+        let (combined_done, mut combined_completion) = tokio::sync::watch::channel(false);
+        let forwarder = tokio::spawn(forward_combined_completion(
+            supervisor_completion,
+            coordinator_completion,
+            combined_done,
+        ));
+
+        coordinator_done.send_replace(true);
+        tokio::task::yield_now().await;
+        assert!(!*combined_completion.borrow_and_update());
+
+        supervisor_done.send_replace(true);
+        combined_completion.changed().await.unwrap();
+        assert!(*combined_completion.borrow_and_update());
+        forwarder.await.unwrap();
     }
 
     #[cfg(all(feature = "systemd-provider", target_os = "linux"))]

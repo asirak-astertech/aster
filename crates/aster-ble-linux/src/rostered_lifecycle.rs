@@ -28,10 +28,12 @@ use crate::{
 use aster_contact::OrderedContact;
 use aster_mesh::NodeId;
 use aster_node::{
-    ContactDisposition, ContactOutcome, ContactReason, MissionPeerExpectation,
-    OrderedEventContactHandle, OrderedEventContactRole, PeerReceipt,
+    ContactDisposition, ContactOutcome, ContactReason, EventAdapterRegistration, EventAdapterState,
+    EventTransportKind, MissionPeerExpectation, OrderedEventContactHandle, OrderedEventContactRole,
+    PeerReceipt,
 };
 use std::{
+    fmt,
     future::{Future, poll_fn},
     pin::Pin,
     sync::{
@@ -202,8 +204,7 @@ impl EpochContactMode {
             ));
             false
         } else if config.role() != FixedRole::Initiator {
-            request.complete_error(DriverError::new(
-                DriverErrorKind::Unavailable,
+            request.complete_error(DriverError::owner_unavailable(
                 "automatic carrier owner is not configured to originate",
             ));
             false
@@ -237,8 +238,7 @@ impl EpochContactMode {
         if let Self::Automatic { pending, .. } = self
             && let Some(request) = pending.take()
         {
-            request.complete_error(DriverError::new(
-                DriverErrorKind::Unavailable,
+            request.complete_error(DriverError::owner_unavailable(
                 "automatic carrier epoch ended before opening",
             ));
         }
@@ -248,8 +248,7 @@ impl EpochContactMode {
         if let Self::Automatic { pending, .. } = self
             && let Some(request) = pending.take()
         {
-            request.complete_error(DriverError::new(
-                DriverErrorKind::Unavailable,
+            request.complete_error(DriverError::owner_unavailable(
                 "automatic carrier has no selectable peer candidate",
             ));
         }
@@ -813,7 +812,11 @@ fn complete_interrupted_contact(
             "automatic carrier epoch ended during open",
         ),
     };
-    request.complete_error(DriverError::new(kind, detail));
+    let error = match kind {
+        DriverErrorKind::Unavailable => DriverError::owner_unavailable(detail),
+        _ => DriverError::new(kind, detail),
+    };
+    request.complete_error(error);
 }
 
 trait DiscoveryNonceSource: Send + Sync {
@@ -877,6 +880,57 @@ fn nonce_unavailable() -> DriverError {
     )
 }
 
+/// Closed reason an automatic BTLE registration was rejected before startup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutomaticBtleRegistrationError {
+    /// The paired registration belongs to another transport kind.
+    WrongTransport,
+    /// Automatic BTLE registration must begin at the fixed initial epoch.
+    InitialEpoch,
+    /// Automatic BTLE registration must begin unavailable.
+    InitialState,
+    /// The registration does not permit Event contacts.
+    NotEventCapable,
+}
+
+impl fmt::Display for AutomaticBtleRegistrationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::WrongTransport => "automatic BTLE registration has the wrong transport kind",
+            Self::InitialEpoch => "automatic BTLE registration has the wrong initial epoch",
+            Self::InitialState => "automatic BTLE registration must begin unavailable",
+            Self::NotEventCapable => "automatic BTLE registration is not Event-capable",
+        })
+    }
+}
+
+impl std::error::Error for AutomaticBtleRegistrationError {}
+
+fn validate_automatic_registration(
+    registration: &EventAdapterRegistration,
+) -> Result<(), AutomaticBtleRegistrationError> {
+    let snapshot = registration.initial_snapshot();
+    if snapshot.kind() != EventTransportKind::BLE_L2CAP_V1 {
+        return Err(AutomaticBtleRegistrationError::WrongTransport);
+    }
+    if snapshot.availability_epoch() != crate::AUTOMATIC_BTLE_INITIAL_AVAILABILITY_EPOCH {
+        return Err(AutomaticBtleRegistrationError::InitialEpoch);
+    }
+    if snapshot.state() != EventAdapterState::Unavailable {
+        return Err(AutomaticBtleRegistrationError::InitialState);
+    }
+    if !snapshot.event_capable() {
+        return Err(AutomaticBtleRegistrationError::NotEventCapable);
+    }
+    Ok(())
+}
+
+struct LegacyAutomaticEventCustody {
+    _carrier: crate::AutomaticBtleCarrierPort,
+    _contacts: OrderedEventContactHandle,
+    _registration: EventAdapterRegistration,
+}
+
 /// Owned unattended Linux rostered-BTLE lifecycle.
 pub struct LinuxRosteredBtleSupervisor {
     availability: watch::Receiver<crate::BtleAvailability>,
@@ -885,9 +939,14 @@ pub struct LinuxRosteredBtleSupervisor {
     platform_owner: Arc<PlatformOwner>,
     output: crate::BtleOperatorOutput,
     failure_park: Option<(Arc<AvailabilityFence>, UnavailableAvailabilityPublisher)>,
+    legacy_event_custody: Option<LegacyAutomaticEventCustody>,
     task: Option<JoinHandle<Result<(), SupervisorError>>>,
     abort_on_unconfirmed_cleanup: bool,
 }
+
+/// Compatibility name for the established Linux Event-supervisor owner.
+#[deprecated(note = "use LinuxRosteredBtleSupervisor")]
+pub type LinuxRosteredBtleEventSupervisor = LinuxRosteredBtleSupervisor;
 
 trait PlatformOwnerLoss: Send + Sync {
     fn force(&self);
@@ -1445,12 +1504,45 @@ pub fn spawn_resolving_linux_rostered_btle_carrier_supervisor(
             platform_owner,
             output,
             failure_park: Some(failure_park),
+            legacy_event_custody: None,
             task: Some(task),
             abort_on_unconfirmed_cleanup: false,
         },
         status,
         port,
     )
+}
+
+/// Starts the established automatic Linux Event-supervisor facade.
+///
+/// New integrations should compose the carrier supervisor with the agent
+/// coordinator. This compatibility entry point deliberately keeps the paired
+/// Event registration unavailable while Linux owns only controller, discovery,
+/// socket, and carrier lifecycle.
+#[deprecated(
+    note = "compose spawn_resolving_linux_rostered_btle_carrier_supervisor with the agent coordinator"
+)]
+#[allow(deprecated)]
+pub fn spawn_resolving_linux_rostered_btle_event_supervisor(
+    config: ValidatedAutomaticRosteredSupervisorConfig,
+    contacts: OrderedEventContactHandle,
+    registration: EventAdapterRegistration,
+) -> Result<
+    (
+        LinuxRosteredBtleEventSupervisor,
+        watch::Receiver<crate::BtleCurrentStatus>,
+    ),
+    AutomaticBtleRegistrationError,
+> {
+    validate_automatic_registration(&registration)?;
+    let (mut supervisor, status, carrier) =
+        spawn_resolving_linux_rostered_btle_carrier_supervisor(config);
+    supervisor.legacy_event_custody = Some(LegacyAutomaticEventCustody {
+        _carrier: carrier,
+        _contacts: contacts,
+        _registration: registration,
+    });
+    Ok((supervisor, status))
 }
 
 async fn run_automatic_resolver_owner<T, F>(
@@ -1550,6 +1642,7 @@ fn spawn_rostered_btle_event_supervisor(
         platform_owner,
         output,
         failure_park: None,
+        legacy_event_custody: None,
         task: Some(task),
         abort_on_unconfirmed_cleanup: true,
     }
@@ -2256,8 +2349,7 @@ where
                             if now >= config.epoch_discovery_credentials().expires_at() {
                                 drop(opened);
                                 if let OutboundAttemptOwner::Automatic(request) = owner {
-                                    request.complete_error(DriverError::new(
-                                        DriverErrorKind::Unavailable,
+                                    request.complete_error(DriverError::owner_unavailable(
                                         "automatic carrier credential expired after open",
                                     ));
                                 }
@@ -2818,7 +2910,8 @@ mod tests {
     };
     use aster_contact::OrderedContact;
     use aster_node::{
-        ContactOutcome, MissionPeerExpectation, OrderedEventContactRole, PeerReceipt,
+        AutomaticEventTransportHandle, ContactOutcome, EventAdapterSnapshot,
+        MissionPeerExpectation, OrderedEventContactRole, PeerReceipt,
     };
     use bluer::{Address, AddressType};
     use std::{
@@ -2834,6 +2927,67 @@ mod tests {
 
     fn config() -> ValidatedRosteredSupervisorConfig {
         config_with_ids([0x11; 32], [0x22; 32])
+    }
+
+    #[test]
+    fn automatic_registration_validation_preserves_established_rejections() {
+        let cases = [
+            (
+                EventAdapterSnapshot::new(
+                    EventTransportKind::IROH_QUIC_V1,
+                    0,
+                    EventAdapterState::Unavailable,
+                    true,
+                    7,
+                ),
+                AutomaticBtleRegistrationError::WrongTransport,
+            ),
+            (
+                EventAdapterSnapshot::new(
+                    EventTransportKind::BLE_L2CAP_V1,
+                    1,
+                    EventAdapterState::Unavailable,
+                    true,
+                    7,
+                ),
+                AutomaticBtleRegistrationError::InitialEpoch,
+            ),
+            (
+                EventAdapterSnapshot::new(
+                    EventTransportKind::BLE_L2CAP_V1,
+                    0,
+                    EventAdapterState::Available,
+                    true,
+                    7,
+                ),
+                AutomaticBtleRegistrationError::InitialState,
+            ),
+            (
+                EventAdapterSnapshot::new(
+                    EventTransportKind::BLE_L2CAP_V1,
+                    0,
+                    EventAdapterState::Unavailable,
+                    false,
+                    7,
+                ),
+                AutomaticBtleRegistrationError::NotEventCapable,
+            ),
+        ];
+
+        for (snapshot, expected) in cases {
+            let handle = AutomaticEventTransportHandle::new();
+            let registration = handle.register_paired(snapshot).unwrap();
+
+            assert_eq!(
+                validate_automatic_registration(&registration),
+                Err(expected)
+            );
+            drop(registration);
+            assert!(
+                handle.register_paired(snapshot).is_some(),
+                "rejected registration must release its lease"
+            );
+        }
     }
 
     fn config_with_ids(
@@ -2897,7 +3051,10 @@ mod tests {
                 Duration::from_secs(3),
             ),
             discovery: RosteredDiscoveryConfig { credentials },
-            role: FixedRole::Initiator,
+            local_mission_id: [0x11; 32],
+            local_mission_authority_id: [0x33; 32],
+            peer_mission_id: [0x22; 32],
+            contact_cadence: Duration::from_secs(60),
             contact_limits: ContactLimits {
                 maximum_frame_bytes: RING1_MAXIMUM_FRAME_BYTES,
                 maximum_exchange_bytes: RING1_MAXIMUM_EXCHANGE_BYTES,
@@ -3605,6 +3762,7 @@ mod tests {
             platform_owner,
             output: crate::BtleOperatorOutput::discard(),
             failure_park: None,
+            legacy_event_custody: None,
             task: Some(task),
             abort_on_unconfirmed_cleanup: true,
         }
@@ -3796,6 +3954,7 @@ mod tests {
             platform_owner: Arc::new(PlatformOwner::default()),
             output: crate::BtleOperatorOutput::discard(),
             failure_park: None,
+            legacy_event_custody: None,
             task: Some(tokio::spawn(async move {
                 let _secret_owner = secret_owner;
                 task_cancellation.cancelled().await;
@@ -4978,7 +5137,7 @@ mod tests {
 
         let candidate = candidates.selected_candidate(newer).unwrap();
         assert!(candidates.try_consume_attempt(AttemptKind::OutboundOpen, newer));
-        let opened = open_candidate(&config, &sockets, &candidate, &LifecycleCancellation::new())
+        let opened = open_candidate(&config, &sockets, candidate, &LifecycleCancellation::new())
             .await
             .unwrap();
 
@@ -5709,6 +5868,19 @@ mod tests {
             .unwrap();
     }
 
+    fn portable_scan_idle_interval() -> Duration {
+        let now = lifecycle_now();
+        let mut admission = DiscoveryAdmission::new();
+        assert_eq!(admission.start_scan(now), crate::ScanStartOutcome::Started);
+        let active_until = admission.scan_schedule(now).transition_at().unwrap();
+        admission.stop_scan(active_until);
+        admission
+            .scan_schedule(active_until)
+            .transition_at()
+            .unwrap()
+            .duration_since(active_until)
+    }
+
     #[tokio::test]
     async fn automatic_outbound_waits_for_the_leased_contact_to_close() {
         let config = Arc::new(config());
@@ -5907,7 +6079,7 @@ mod tests {
             crate::BtleAvailability::Unavailable(_)
         ));
 
-        tokio::time::advance(SCAN_IDLE_INTERVAL).await;
+        tokio::time::advance(portable_scan_idle_interval()).await;
         discovery.scan_started.notified().await;
         send_automatic_observation_with_nonce(&discovery, config.as_ref(), locator, [0x75; 16])
             .await;

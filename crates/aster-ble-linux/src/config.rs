@@ -16,6 +16,8 @@ pub const RING1_MAXIMUM_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub const RING1_MAXIMUM_EXCHANGE_BYTES: usize = 64 * 1024 * 1024;
 /// Longest platform or authenticated-progress operation in the Ring-1 profile.
 pub const RING1_MAXIMUM_DEADLINE: Duration = Duration::from_secs(30);
+/// Initial unavailable epoch used when registering the automatic BTLE adapter.
+pub const AUTOMATIC_BTLE_INITIAL_AVAILABILITY_EPOCH: u64 = 0;
 /// Smallest kernel-reported MTU accepted in either direction for an Event contact.
 ///
 /// LE Credit-Based L2CAP implementations must support 23-byte MTUs. Aster's
@@ -633,8 +635,14 @@ pub struct AutomaticRosteredSupervisorConfig {
     pub controller_probe_limits: ControllerProbeLimits,
     /// Fixed discovery policy and leased credentials.
     pub discovery: RosteredDiscoveryConfig,
-    /// Carrier direction selected by the agent's host policy.
-    pub role: FixedRole,
+    /// Local authenticated mission identity retained for source compatibility.
+    pub local_mission_id: NodeId,
+    /// Stable local mission authority retained for agent coordination.
+    pub local_mission_authority_id: NodeId,
+    /// Exact authenticated mission peer identity.
+    pub peer_mission_id: NodeId,
+    /// Delay between successful preferred-direction contacts.
+    pub contact_cadence: Duration,
     /// Existing protected-contact limits.
     pub contact_limits: ContactLimits,
 }
@@ -646,15 +654,24 @@ impl AutomaticRosteredSupervisorConfig {
             controller_policy,
             controller_probe_limits,
             discovery,
-            role,
+            local_mission_id,
+            local_mission_authority_id,
+            peer_mission_id,
+            contact_cadence,
             contact_limits,
         } = self;
         validate_probe_limits(controller_probe_limits)?;
+        validate_contact_cadence(contact_cadence)?;
+        let role = derive_role(local_mission_id, peer_mission_id)?;
         Ok(ValidatedAutomaticRosteredSupervisorConfig {
             controller_policy,
             controller_probe_limits,
             discovery: Arc::new(discovery.validate()),
+            local_mission_id,
+            local_mission_authority_id,
+            peer_mission_id,
             role,
+            contact_cadence,
             contact_limits: contact_limits.validate()?,
         })
     }
@@ -667,7 +684,9 @@ impl fmt::Debug for AutomaticRosteredSupervisorConfig {
             .field("controller_policy", &self.controller_policy)
             .field("controller_probe_limits", &self.controller_probe_limits)
             .field("discovery", &self.discovery)
-            .field("role", &self.role)
+            .field("local_mission_authority_id", &"[REDACTED]")
+            .field("role", &"derived after validation")
+            .field("contact_cadence", &self.contact_cadence)
             .field("contact_limits", &self.contact_limits)
             .field("transient_and_mission_material", &"[REDACTED]")
             .finish()
@@ -764,7 +783,11 @@ pub struct ValidatedAutomaticRosteredSupervisorConfig {
     controller_policy: ControllerAdmissionPolicy,
     controller_probe_limits: ControllerProbeLimits,
     discovery: Arc<ValidatedRosteredDiscoveryConfig>,
+    local_mission_id: NodeId,
+    local_mission_authority_id: NodeId,
+    peer_mission_id: NodeId,
     role: FixedRole,
+    contact_cadence: Duration,
     contact_limits: ValidatedContactLimits,
 }
 
@@ -779,9 +802,30 @@ impl ValidatedAutomaticRosteredSupervisorConfig {
         self.controller_probe_limits
     }
 
+    /// Local authenticated mission identity retained for compatibility.
+    pub const fn local_mission_id(&self) -> NodeId {
+        self.local_mission_id
+    }
+
+    /// Stable local mission authority used by the agent coordinator.
+    pub const fn local_mission_authority_id(&self) -> NodeId {
+        self.local_mission_authority_id
+    }
+
+    /// Exact authenticated mission peer identity.
+    pub const fn peer_mission_id(&self) -> NodeId {
+        self.peer_mission_id
+    }
+
     /// Carrier direction selected by the agent's host policy.
     pub const fn role(&self) -> FixedRole {
         self.role
+    }
+
+    /// Delay retained for source compatibility; automatic Linux carrier
+    /// ownership does not apply Event scheduling policy.
+    pub const fn contact_cadence(&self) -> Duration {
+        self.contact_cadence
     }
 
     pub(crate) fn discovery_credentials_expires_at(&self) -> std::time::Instant {
@@ -807,7 +851,7 @@ impl ValidatedAutomaticRosteredSupervisorConfig {
             discovery: RosteredDiscoveryStorage::Automatic(self.discovery.clone()),
             mission: RosteredMissionContext::AutomaticCarrier,
             role: self.role,
-            contact_cadence: Duration::ZERO,
+            contact_cadence: self.contact_cadence,
             contact_limits: self.contact_limits,
         })
     }
@@ -821,6 +865,7 @@ impl fmt::Debug for ValidatedAutomaticRosteredSupervisorConfig {
             .field("controller_probe_limits", &self.controller_probe_limits)
             .field("discovery", &self.discovery)
             .field("role", &self.role)
+            .field("contact_cadence", &self.contact_cadence)
             .field("contact_limits", &self.contact_limits)
             .field("transient_and_mission_material", &"[REDACTED]")
             .finish()
@@ -1019,7 +1064,11 @@ mod tests {
         }))
     }
 
-    fn automatic_rostered(role: FixedRole) -> AutomaticRosteredSupervisorConfig {
+    fn automatic_rostered(
+        local_mission_id: NodeId,
+        local_mission_authority_id: NodeId,
+        peer_mission_id: NodeId,
+    ) -> AutomaticRosteredSupervisorConfig {
         let credentials = LeasedDiscoveryCredentialSet::new(
             DiscoveryCredential::new(
                 DiscoveryGeneration::new(7).unwrap(),
@@ -1037,7 +1086,10 @@ mod tests {
                 Duration::from_secs(8),
             ),
             discovery: RosteredDiscoveryConfig { credentials },
-            role,
+            local_mission_id,
+            local_mission_authority_id,
+            peer_mission_id,
+            contact_cadence: Duration::from_secs(60),
             contact_limits: ContactLimits {
                 maximum_frame_bytes: RING1_MAXIMUM_FRAME_BYTES,
                 maximum_exchange_bytes: RING1_MAXIMUM_EXCHANGE_BYTES,
@@ -1061,9 +1113,15 @@ mod tests {
 
         #[test]
         fn automatic_config_validates_without_present_controller() {
-            let validated = automatic_rostered(FixedRole::Initiator).validate().unwrap();
+            let validated = automatic_rostered([0x11; 32], [0x33; 32], [0x22; 32])
+                .validate()
+                .unwrap();
 
             assert_eq!(validated.role(), FixedRole::Initiator);
+            assert_eq!(validated.local_mission_id(), [0x11; 32]);
+            assert_eq!(validated.local_mission_authority_id(), [0x33; 32]);
+            assert_eq!(validated.peer_mission_id(), [0x22; 32]);
+            assert_eq!(validated.contact_cadence(), Duration::from_secs(60));
         }
 
         #[test]

@@ -20,8 +20,11 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle};
 
 pub(super) const INITIAL_EVENT_AVAILABILITY_EPOCH: u64 = 0;
-const CONTACT_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
-const COORDINATOR_DRAIN_DEADLINE: Duration = Duration::from_secs(6);
+// Linux owns a five-second stop/contact bound. The agent waits one additional
+// second for that owner, and the coordinator gets a further second to join all
+// child loops without racing either inner deadline.
+const CONTACT_DRAIN_DEADLINE: Duration = Duration::from_secs(6);
+const COORDINATOR_DRAIN_DEADLINE: Duration = Duration::from_secs(7);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ReadinessMappingError;
@@ -383,27 +386,30 @@ async fn run_outbound_attempt(
             let contact = carrier.into_contact();
             run_contact_to_completion(contact.clone(), attempt.run(contact), cancellation).await?;
         }
-        CarrierOpenRace::Opened(Err(error)) => match classify_open_failure(error.kind()) {
-            OpenFailureDisposition::Fatal => {
-                let _ = attempt.cancel_carrier_open();
-                return Err(BtleRuntimeOwnerError::Cleanup);
+        CarrierOpenRace::Opened(Err(error)) => {
+            match classify_open_failure(error.kind(), error.authorizes_reselection()) {
+                OpenFailureDisposition::Fatal => {
+                    let _ = attempt.cancel_carrier_open();
+                    return Err(BtleRuntimeOwnerError::Cleanup);
+                }
+                OpenFailureDisposition::Unavailable => {
+                    let _ = attempt.fail_carrier_open();
+                }
+                OpenFailureDisposition::TimedOut => {
+                    let _ = attempt.fail_unauthenticated_carrier_open(
+                        UnauthenticatedCarrierOpenFailure::TimedOut,
+                    );
+                }
+                OpenFailureDisposition::Cancelled => {
+                    let _ = attempt.cancel_carrier_open();
+                }
+                OpenFailureDisposition::Interrupted => {
+                    let _ = attempt.fail_unauthenticated_carrier_open(
+                        UnauthenticatedCarrierOpenFailure::Interrupted,
+                    );
+                }
             }
-            OpenFailureDisposition::Unavailable => {
-                let _ = attempt.fail_carrier_open();
-            }
-            OpenFailureDisposition::TimedOut => {
-                let _ = attempt
-                    .fail_unauthenticated_carrier_open(UnauthenticatedCarrierOpenFailure::TimedOut);
-            }
-            OpenFailureDisposition::Cancelled => {
-                let _ = attempt.cancel_carrier_open();
-            }
-            OpenFailureDisposition::Interrupted => {
-                let _ = attempt.fail_unauthenticated_carrier_open(
-                    UnauthenticatedCarrierOpenFailure::Interrupted,
-                );
-            }
-        },
+        }
     }
     Ok(())
 }
@@ -458,10 +464,16 @@ enum OpenFailureDisposition {
     Interrupted,
 }
 
-const fn classify_open_failure(kind: DriverErrorKind) -> OpenFailureDisposition {
+const fn classify_open_failure(
+    kind: DriverErrorKind,
+    authorizes_reselection: bool,
+) -> OpenFailureDisposition {
     match kind {
         DriverErrorKind::Configuration => OpenFailureDisposition::Fatal,
-        DriverErrorKind::Unavailable => OpenFailureDisposition::Unavailable,
+        DriverErrorKind::Unavailable if authorizes_reselection => {
+            OpenFailureDisposition::Unavailable
+        }
+        DriverErrorKind::Unavailable => OpenFailureDisposition::Interrupted,
         DriverErrorKind::Timeout => OpenFailureDisposition::TimedOut,
         DriverErrorKind::Cancelled => OpenFailureDisposition::Cancelled,
         DriverErrorKind::Transport | DriverErrorKind::PeerRejected => {
@@ -687,6 +699,23 @@ mod tests {
         assert!(drained.load(Ordering::Acquire));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn carrier_open_drain_allows_linux_owned_cleanup_deadline() {
+        assert!(CONTACT_DRAIN_DEADLINE > Duration::from_secs(5));
+        assert!(COORDINATOR_DRAIN_DEADLINE > CONTACT_DRAIN_DEADLINE);
+        let open = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        tokio::pin!(open);
+        let cancellation = OpenCancellation::new();
+        let drain = cancel_and_drain_carrier_open(&cancellation, open.as_mut());
+        tokio::pin!(drain);
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(drain.await, Ok(()));
+    }
+
     #[test]
     fn outbound_authority_requires_exact_transport_mission_and_peer() {
         let mission = [0x11; 32];
@@ -724,27 +753,39 @@ mod tests {
     #[test]
     fn driver_open_failures_map_to_closed_event_outcomes() {
         assert_eq!(
-            classify_open_failure(DriverErrorKind::Configuration),
+            classify_open_failure(DriverErrorKind::Configuration, false),
             OpenFailureDisposition::Fatal
         );
         assert_eq!(
-            classify_open_failure(DriverErrorKind::Unavailable),
-            OpenFailureDisposition::Unavailable
+            classify_open_failure(DriverErrorKind::Unavailable, false),
+            OpenFailureDisposition::Interrupted
         );
         assert_eq!(
-            classify_open_failure(DriverErrorKind::Timeout),
+            classify_open_failure(DriverErrorKind::Timeout, false),
             OpenFailureDisposition::TimedOut
         );
         assert_eq!(
-            classify_open_failure(DriverErrorKind::Cancelled),
+            classify_open_failure(DriverErrorKind::Cancelled, false),
             OpenFailureDisposition::Cancelled
         );
         for kind in [DriverErrorKind::Transport, DriverErrorKind::PeerRejected] {
             assert_eq!(
-                classify_open_failure(kind),
+                classify_open_failure(kind, false),
                 OpenFailureDisposition::Interrupted
             );
         }
+    }
+
+    #[test]
+    fn unavailable_reselect_requires_owner_proof() {
+        assert_eq!(
+            classify_open_failure(DriverErrorKind::Unavailable, false),
+            OpenFailureDisposition::Interrupted
+        );
+        assert_eq!(
+            classify_open_failure(DriverErrorKind::Unavailable, true),
+            OpenFailureDisposition::Unavailable
+        );
     }
 
     #[test]

@@ -28,13 +28,13 @@ pub use automatic_carrier::{
     AutomaticBtleCarrierPort, AutomaticBtleCarrierReadiness, AutomaticBtleCarrierReadinessMonitor,
 };
 pub use config::{
-    AutomaticRosteredSupervisorConfig, BTLE_EVENT_MINIMUM_DIRECTIONAL_MTU_BYTES, ContactLimits,
-    ControllerConfig, DriverConfig, FixedRole, LinkConfig, OpenRequest, RING1_MAXIMUM_DEADLINE,
-    RING1_MAXIMUM_EXCHANGE_BYTES, RING1_MAXIMUM_FRAME_BYTES, RosteredAdapterConfig,
-    RosteredDiscoveryConfig, RosteredSupervisorConfig, SupervisorConfig,
-    ValidatedAutomaticRosteredSupervisorConfig, ValidatedConfig, ValidatedContactLimits,
-    ValidatedControllerConfig, ValidatedLinkConfig, ValidatedRosteredDiscoveryConfig,
-    ValidatedRosteredSupervisorConfig, ValidatedSupervisorConfig,
+    AUTOMATIC_BTLE_INITIAL_AVAILABILITY_EPOCH, AutomaticRosteredSupervisorConfig,
+    BTLE_EVENT_MINIMUM_DIRECTIONAL_MTU_BYTES, ContactLimits, ControllerConfig, DriverConfig,
+    FixedRole, LinkConfig, OpenRequest, RING1_MAXIMUM_DEADLINE, RING1_MAXIMUM_EXCHANGE_BYTES,
+    RING1_MAXIMUM_FRAME_BYTES, RosteredAdapterConfig, RosteredDiscoveryConfig,
+    RosteredSupervisorConfig, SupervisorConfig, ValidatedAutomaticRosteredSupervisorConfig,
+    ValidatedConfig, ValidatedContactLimits, ValidatedControllerConfig, ValidatedLinkConfig,
+    ValidatedRosteredDiscoveryConfig, ValidatedRosteredSupervisorConfig, ValidatedSupervisorConfig,
 };
 pub use controller::{
     AvailabilityReason, BTLE_OPERATOR_OUTPUT_CAPACITY, BtleAvailability, BtleCurrentStatus,
@@ -59,11 +59,39 @@ pub use platform::{
     open_contact_with_factory,
 };
 pub(crate) use policy::LifecycleCancellation;
+#[allow(deprecated)]
 pub use rostered_lifecycle::{
-    LinuxRosteredBtleSupervisor, spawn_linux_rostered_btle_event_supervisor,
+    AutomaticBtleRegistrationError, LinuxRosteredBtleEventSupervisor, LinuxRosteredBtleSupervisor,
+    spawn_linux_rostered_btle_event_supervisor,
     spawn_resolving_linux_rostered_btle_carrier_supervisor,
+    spawn_resolving_linux_rostered_btle_event_supervisor,
 };
 pub use stream::{NegotiatedMtu, SocketOpen};
+
+#[cfg(test)]
+#[allow(deprecated)]
+mod compatibility_tests {
+    use super::*;
+    use aster_node::{EventAdapterRegistration, OrderedEventContactHandle};
+
+    type LegacyAutomaticSpawn = fn(
+        ValidatedAutomaticRosteredSupervisorConfig,
+        OrderedEventContactHandle,
+        EventAdapterRegistration,
+    ) -> Result<
+        (
+            LinuxRosteredBtleEventSupervisor,
+            tokio::sync::watch::Receiver<BtleCurrentStatus>,
+        ),
+        AutomaticBtleRegistrationError,
+    >;
+
+    #[test]
+    fn established_automatic_linux_exports_remain_source_compatible() {
+        assert_eq!(AUTOMATIC_BTLE_INITIAL_AVAILABILITY_EPOCH, 0);
+        let _: LegacyAutomaticSpawn = spawn_resolving_linux_rostered_btle_event_supervisor;
+    }
+}
 
 use std::{
     error::Error,
@@ -100,12 +128,25 @@ pub enum DriverErrorKind {
 pub struct DriverError {
     kind: DriverErrorKind,
     detail: &'static str,
+    reselection_authority: bool,
 }
 
 impl DriverError {
     /// Creates an error from a closed category and non-sensitive static detail.
     pub const fn new(kind: DriverErrorKind, detail: &'static str) -> Self {
-        Self { kind, detail }
+        Self {
+            kind,
+            detail,
+            reselection_authority: false,
+        }
+    }
+
+    pub(crate) const fn owner_unavailable(detail: &'static str) -> Self {
+        Self {
+            kind: DriverErrorKind::Unavailable,
+            detail,
+            reselection_authority: true,
+        }
     }
 
     /// Closed error category.
@@ -116,6 +157,12 @@ impl DriverError {
     /// Sanitized diagnostic without controller or peer locators.
     pub const fn detail(&self) -> &'static str {
         self.detail
+    }
+
+    /// Whether the carrier owner proved adapter/epoch absence and therefore
+    /// authorizes Event to reselect another adapter.
+    pub const fn authorizes_reselection(&self) -> bool {
+        self.reselection_authority
     }
 }
 

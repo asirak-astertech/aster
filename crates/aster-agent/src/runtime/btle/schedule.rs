@@ -911,18 +911,20 @@ mod tests {
         let prepared = listener_prepared(&state);
         let role_seen = Arc::new(AtomicBool::new(false));
         let role_observer = role_seen.clone();
-        let (startup, automatic_observer) = BtleRuntimeStartup::automatic_linux_with_test_owner(
-            prepared,
-            policy,
-            &state,
-            move |config, registration, _contacts, _mission, _peer| {
-                assert_eq!(config.role(), FixedRole::Listener);
-                role_observer.store(true, Ordering::Release);
-                let (_, control, attempts) = registration.into_parts();
-                Ok(super::super::unavailable_owner(control, attempts, ()))
-            },
-        )
-        .expect("listener startup composition");
+        #[allow(deprecated)]
+        let (startup, automatic_observer) =
+            BtleRuntimeStartup::automatic_linux_with_test_supervisor(
+                prepared,
+                policy,
+                &state,
+                move |config, _contacts, registration| {
+                    assert_eq!(config.role(), FixedRole::Listener);
+                    role_observer.store(true, Ordering::Release);
+                    let (_, control, attempts) = registration.into_parts();
+                    Ok(super::super::unavailable_owner(control, attempts, ()))
+                },
+            )
+            .expect("listener startup composition");
         let mut active = startup.start(&node).expect("listener runtime");
         let _automatic = automatic_observer.await.expect("automatic observer");
         active.install_eligibility().expect("listener eligibility");

@@ -154,6 +154,12 @@ impl AutomaticBtleCarrierRelease {
     }
 }
 
+impl Drop for AutomaticBtleCarrierRelease {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 fn lease_ordered_contact(
     contact: Arc<dyn OrderedContact>,
 ) -> (AutomaticBtleCarrier, AutomaticBtleCarrierRelease) {
@@ -266,8 +272,7 @@ impl AutomaticBtleCarrierOutbound {
             result = &mut send => {
                 if result.is_err() {
                     cancel_on_drop.disarm();
-                    return Err(DriverError::new(
-                        DriverErrorKind::Unavailable,
+                    return Err(DriverError::owner_unavailable(
                         "automatic carrier owner is unavailable",
                     ));
                 }
@@ -296,8 +301,7 @@ impl AutomaticBtleCarrierOutbound {
                 match result {
                     Ok(Ok(contact)) => Ok(contact),
                     Ok(Err(error)) => Err(error),
-                    Err(_) => Err(DriverError::new(
-                        DriverErrorKind::Unavailable,
+                    Err(_) => Err(DriverError::owner_unavailable(
                         "automatic carrier owner stopped before completing the open",
                     )),
                 }
@@ -654,6 +658,25 @@ mod tests {
             panic!("a closed backend must fail the outbound request");
         };
         assert_eq!(error.kind(), DriverErrorKind::Unavailable);
+        assert!(error.authorizes_reselection());
+    }
+
+    #[tokio::test]
+    async fn backend_socket_unavailable_does_not_authorize_reselection() {
+        let (mut backend, port) = activating_channel();
+        let (_, outbound, _) = port.into_parts();
+        let opened = tokio::spawn(async move { outbound.open(OpenCancellation::new()).await });
+        let request = backend.recv_outbound().await.unwrap();
+        assert!(request.complete_error(DriverError::new(
+            DriverErrorKind::Unavailable,
+            "ambiguous socket failure",
+        )));
+
+        let Err(error) = opened.await.unwrap() else {
+            panic!("an ambiguous backend failure must fail the open");
+        };
+        assert_eq!(error.kind(), DriverErrorKind::Unavailable);
+        assert!(!error.authorizes_reselection());
     }
 
     #[tokio::test]
@@ -789,6 +812,20 @@ mod tests {
         drop(contact);
 
         assert_eq!(release.released.try_recv(), Ok(()));
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dropping_linux_release_closes_agent_held_contact_once() {
+        let (contact, closes) = TestOrderedContact::tracked();
+        let (carrier, release) = lease_ordered_contact(contact);
+        let contact = carrier.into_contact();
+
+        drop(release);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+
+        contact.close();
+        drop(contact);
         assert_eq!(closes.load(Ordering::SeqCst), 1);
     }
 }
