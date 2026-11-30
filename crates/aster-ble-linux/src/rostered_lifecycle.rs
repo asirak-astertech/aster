@@ -1,6 +1,6 @@
 use crate::{
     AsterRosterBeaconV1, AttemptKind, DiscoveryAdmission, DiscoveryCandidate, DiscoveryRecordError,
-    DriverError, DriverErrorKind, FixedRole, InboundAdmission, ObservationOutcome, SupervisorError,
+    DriverError, DriverErrorKind, FixedRole, ObservationOutcome, SupervisorError,
     ValidatedAutomaticRosteredSupervisorConfig, ValidatedRosteredSupervisorConfig,
     controller_resolver::{
         ControllerEpochActivator, ControllerEpochView, OperationalControllerEpoch,
@@ -15,7 +15,7 @@ use crate::{
         },
         socket::{
             AcceptedSocket, BluezRosteredSocketFactory, OpenedContact, RosteredSocketFactory,
-            opened_admitted_rostered_contact, opened_rostered_contact,
+            opened_rostered_contact,
         },
     },
     policy::{CappedBackoff, LifecycleCancellation, LifecycleCancellationObserver},
@@ -77,7 +77,7 @@ enum EpochEvent {
     ScanDeadline,
     ScanIdleDeadline,
     InboundAccepted(Result<(AcceptedSocket, crate::CanonicalLocator), DriverError>),
-    InboundReady(Result<(crate::SocketOpen, InboundAdmission), DriverError>),
+    InboundReady(Result<(crate::SocketOpen, crate::CanonicalLocator), DriverError>),
     InboundAcceptReady,
     OutboundRetry,
     CoordinatorAttempt(CoordinatorAttemptEvent),
@@ -91,7 +91,10 @@ type InboundAcceptFuture = Pin<
     Box<dyn Future<Output = Result<(AcceptedSocket, crate::CanonicalLocator), DriverError>> + Send>,
 >;
 type InboundReadinessFuture = Pin<
-    Box<dyn Future<Output = Result<(crate::SocketOpen, InboundAdmission), DriverError>> + Send>,
+    Box<
+        dyn Future<Output = Result<(crate::SocketOpen, crate::CanonicalLocator), DriverError>>
+            + Send,
+    >,
 >;
 type CoordinatorAttemptFuture = Pin<Box<dyn Future<Output = Result<(), ContactOutcome>> + Send>>;
 type CoordinatorRevocationFuture<'a> = Pin<Box<dyn Future<Output = ContactOutcome> + Send + 'a>>;
@@ -699,7 +702,7 @@ impl ContactPhase {
                     let open = open_candidate(
                         config.as_ref(),
                         sockets.as_ref(),
-                        &candidate,
+                        candidate,
                         &work_cancellation,
                     );
                     tokio::pin!(open);
@@ -742,14 +745,14 @@ impl ContactPhase {
 
     fn admitting_inbound(
         accepted: AcceptedSocket,
-        admission: InboundAdmission,
+        locator: crate::CanonicalLocator,
         readiness_timeout: Duration,
     ) -> Self {
         Self::AdmittingInbound(Box::pin(async move {
             accepted
                 .finish(readiness_timeout)
                 .await
-                .map(|socket| (socket, admission))
+                .map(|socket| (socket, locator))
         }))
     }
 
@@ -2193,29 +2196,28 @@ where
                         Err(error) => break Err(supervisor_error(error)),
                     };
                     let now = lifecycle_now();
-                    let inbound_admission =
-                        match admit_inbound_contact(&config, &mut admission, locator, now, mode) {
-                            InboundContactAdmission::Admitted(grant) => grant,
-                            InboundContactAdmission::Rejected => {
-                                drop(accepted_socket);
-                                contact_phase =
-                                    ContactPhase::accepting(sockets.clone(), listener.clone());
-                                continue;
-                            }
-                            InboundContactAdmission::BackoffUntil(deadline) => {
-                                drop(accepted_socket);
-                                contact_phase = ContactPhase::paused_until(deadline);
-                                continue;
-                            }
-                        };
+                    match admit_inbound_contact(&config, &mut admission, locator, now, mode) {
+                        InboundContactAdmission::Admitted => {}
+                        InboundContactAdmission::Rejected => {
+                            drop(accepted_socket);
+                            contact_phase =
+                                ContactPhase::accepting(sockets.clone(), listener.clone());
+                            continue;
+                        }
+                        InboundContactAdmission::BackoffUntil(deadline) => {
+                            drop(accepted_socket);
+                            contact_phase = ContactPhase::paused_until(deadline);
+                            continue;
+                        }
+                    };
                     contact_phase = ContactPhase::admitting_inbound(
                         accepted_socket,
-                        inbound_admission,
+                        locator,
                         config.open_timeout(),
                     );
                 }
                 EpochEvent::InboundReady(ready) => {
-                    let (opened_socket, inbound_admission) = match ready {
+                    let (opened_socket, locator) = match ready {
                         Ok(ready) => ready,
                         Err(error) if error.kind() == DriverErrorKind::PeerRejected => {
                             contact_phase =
@@ -2224,11 +2226,7 @@ where
                         }
                         Err(error) => break Err(supervisor_error(error)),
                     };
-                    let opened = match opened_admitted_rostered_contact(
-                        &config,
-                        inbound_admission,
-                        opened_socket,
-                    ) {
+                    let opened = match opened_rostered_contact(&config, locator, opened_socket) {
                         Ok(opened) => opened,
                         Err(error) if error.kind() == DriverErrorKind::PeerRejected => {
                             contact_phase =
@@ -2658,7 +2656,7 @@ fn lifecycle_now() -> Instant {
 }
 
 enum InboundContactAdmission {
-    Admitted(InboundAdmission),
+    Admitted,
     Rejected,
     BackoffUntil(Instant),
 }
@@ -2670,42 +2668,39 @@ fn admit_inbound_contact(
     now: Instant,
     mode: &EpochContactMode,
 ) -> InboundContactAdmission {
-    if !mode.accepts_inbound(config) || now >= config.epoch_discovery_credentials().expires_at() {
+    if admission.candidate(locator, now).is_none()
+        || !mode.accepts_inbound(config)
+        || now >= config.epoch_discovery_credentials().expires_at()
+    {
         return InboundContactAdmission::Rejected;
     }
-    let locator = locator.to_transient();
-    let Some(grant) = admission.admit_inbound(&locator, now) else {
-        if admission.candidate(&locator, now).is_none() {
-            return InboundContactAdmission::Rejected;
-        }
+    if !admission.admit_inbound(locator, now) {
         return InboundContactAdmission::BackoffUntil(
             admission.attempt_retry_at(AttemptKind::InboundAccept, now),
         );
-    };
+    }
     if !admission.try_consume_attempt(AttemptKind::MissionHandshake, now) {
         return InboundContactAdmission::BackoffUntil(
             admission.attempt_retry_at(AttemptKind::MissionHandshake, now),
         );
     }
-    InboundContactAdmission::Admitted(grant)
+    InboundContactAdmission::Admitted
 }
 
 async fn open_candidate<S>(
     config: &ValidatedRosteredSupervisorConfig,
     sockets: &S,
-    candidate: &DiscoveryCandidate,
+    candidate: DiscoveryCandidate,
     cancellation: &LifecycleCancellation,
 ) -> Result<OpenedContact, DriverError>
 where
     S: RosteredSocketFactory,
 {
-    let locator = crate::CanonicalLocator::from_transient(candidate.locator()).map_err(|_| {
-        DriverError::new(
-            DriverErrorKind::Configuration,
-            "portable discovery candidate contains an invalid Linux locator",
-        )
-    })?;
-    let connect = sockets.connect(config.controller(), locator, candidate.listener_psm());
+    let connect = sockets.connect(
+        config.controller(),
+        candidate.locator(),
+        candidate.listener_psm(),
+    );
     let opened = tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(DriverError::new(
@@ -2720,7 +2715,7 @@ where
             )),
         }
     }?;
-    opened_rostered_contact(config, locator, opened)
+    opened_rostered_contact(config, candidate.locator(), opened)
 }
 
 async fn run_opened_contact(
@@ -2852,7 +2847,7 @@ fn admit_platform_observation(
     now: Instant,
 ) -> ObservationOutcome {
     admission.observe(
-        observation.locator().to_transient(),
+        observation.locator(),
         observation.record(),
         config.epoch_discovery_credentials(),
         now,
@@ -4557,7 +4552,7 @@ mod tests {
         );
         assert_eq!(
             admission.selected_candidate(now).unwrap().locator(),
-            &locator.to_transient()
+            locator
         );
     }
 
@@ -5037,7 +5032,7 @@ mod tests {
         assert_eq!(candidates.start_scan(now), crate::ScanStartOutcome::Started);
         assert_eq!(
             candidates.observe(
-                older_locator.to_transient(),
+                older_locator,
                 &older_record,
                 config.discovery_credentials(),
                 now,
@@ -5046,7 +5041,7 @@ mod tests {
         );
         assert_eq!(
             candidates.observe(
-                newer_locator.to_transient(),
+                newer_locator,
                 &newer_record,
                 config.discovery_credentials(),
                 newer,

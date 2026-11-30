@@ -180,6 +180,15 @@ pub struct ScanWindowCounters {
 }
 
 impl ScanWindowCounters {
+    /// Empty counters before a scan window has started.
+    pub const fn empty() -> Self {
+        Self {
+            callbacks: 0,
+            hmac_verifications: 0,
+            accepted_tokens: 0,
+        }
+    }
+
     /// Total callbacks structurally considered in this window.
     pub const fn callbacks(self) -> u16 {
         self.callbacks

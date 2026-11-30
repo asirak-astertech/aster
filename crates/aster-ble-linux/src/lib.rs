@@ -45,8 +45,8 @@ pub use controller_selection::{
 };
 pub use discovery::{
     AttemptKind, CanonicalLocator, CanonicalLocatorError, DiscoveryAdmission, DiscoveryCandidate,
-    InboundAdmission, ObservationOutcome, ObservationRejection, ScanSchedule, ScanStartOutcome,
-    ScanState, ScanStopReason, ScanWindowCounters,
+    ObservationOutcome, ObservationRejection, ScanSchedule, ScanStartOutcome, ScanState,
+    ScanStopReason, ScanWindowCounters,
 };
 pub use lifecycle::{LinuxBtleEventSupervisor, SupervisorError, spawn_linux_btle_event_supervisor};
 pub use platform::{
