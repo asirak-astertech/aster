@@ -1496,6 +1496,13 @@ mod tests {
         };
 
         const PEER: aster_mesh::NodeId = [0xaa; 32];
+        const TEST_WAIT: Duration = Duration::from_secs(3);
+
+        async fn bounded<T>(future: impl Future<Output = T>) -> T {
+            tokio::time::timeout(TEST_WAIT, future)
+                .await
+                .expect("production boundary wait exceeded three seconds")
+        }
 
         struct Harness {
             state: std::path::PathBuf,
@@ -1524,7 +1531,7 @@ mod tests {
                     .to_vec(),
                 )
                 .expect("test mission");
-                let node = aster_node::start_transport_neutral_node(
+                let node = bounded(aster_node::start_transport_neutral_node(
                     aster_node::TransportNeutralNodeConfig {
                         state: state.clone(),
                         mission,
@@ -1533,7 +1540,7 @@ mod tests {
                         run_for: None,
                         application: aster_node::NodeApplication::Relay,
                     },
-                )
+                ))
                 .await
                 .expect("transport-neutral node");
                 let automatic = node.automatic_event_transports();
@@ -1581,11 +1588,12 @@ mod tests {
             }
 
             async fn stop(self) {
-                self.coordinator
-                    .shutdown()
+                bounded(self.coordinator.shutdown())
                     .await
                     .expect("coordinator shutdown");
-                self.node.shutdown().await.expect("test node shutdown");
+                bounded(self.node.shutdown())
+                    .await
+                    .expect("test node shutdown");
                 std::fs::remove_dir_all(self.state).expect("test state cleanup");
             }
 
@@ -1617,15 +1625,17 @@ mod tests {
             let mut owner_completion = owner.completion();
 
             drop(driver);
-            coordinator_completion.changed().await.unwrap();
+            bounded(coordinator_completion.changed()).await.unwrap();
             assert!(*coordinator_completion.borrow_and_update());
             assert!(!*owner_completion.borrow_and_update());
 
             terminal.finish(Ok(())).expect("finish Linux supervisor");
-            owner_completion.changed().await.unwrap();
+            bounded(owner_completion.changed()).await.unwrap();
             assert!(*owner_completion.borrow_and_update());
-            Box::new(owner).join().await.expect("combined owner join");
-            node.shutdown().await.expect("test node shutdown");
+            bounded(Box::new(owner).join())
+                .await
+                .expect("combined owner join");
+            bounded(node.shutdown()).await.expect("test node shutdown");
             std::fs::remove_dir_all(state).expect("test state cleanup");
         }
 
@@ -1636,11 +1646,9 @@ mod tests {
                 "ambiguous-unavailable"
             })
             .await;
-            harness.publish_available();
             let attempt = harness.spawn_attempt();
-            let request = harness
-                .driver
-                .recv_outbound()
+            harness.publish_available();
+            let request = bounded(harness.driver.recv_outbound())
                 .await
                 .expect("production outbound request");
             if owner_proven {
@@ -1649,7 +1657,8 @@ mod tests {
                 request.fail_ambiguous_unavailable()
             }
             .expect("deliver open failure");
-            let AutomaticEventAttemptOutcome::Completed(Err(outcome)) = attempt.await.unwrap()
+            let AutomaticEventAttemptOutcome::Completed(Err(outcome)) =
+                bounded(attempt).await.unwrap()
             else {
                 panic!("carrier failure must complete the Event attempt");
             };
@@ -1670,37 +1679,6 @@ mod tests {
             let outcome = open_failure(true).await;
             assert_eq!(outcome.disposition(), ContactDisposition::Reselect);
             assert!(outcome.permits_reselection());
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn production_coordinator_cancellation_drains_linux_five_second_cleanup() {
-            let mut harness = Harness::start("bounded-cancellation").await;
-            harness.publish_available();
-            let attempt = harness.spawn_attempt();
-            let request = harness
-                .driver
-                .recv_outbound()
-                .await
-                .expect("production outbound request");
-            let linux_cleanup = tokio::spawn(async move {
-                request.wait_cancelled().await;
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                request.fail_owner_unavailable().unwrap();
-            });
-
-            harness.coordinator.cancel();
-            let shutdown = tokio::spawn(async move { harness.coordinator.shutdown().await });
-            tokio::task::yield_now().await;
-            tokio::time::advance(Duration::from_secs(5)).await;
-            shutdown.await.unwrap().expect("cleanup within Linux bound");
-            linux_cleanup.await.unwrap();
-            let AutomaticEventAttemptOutcome::Completed(Err(outcome)) = attempt.await.unwrap()
-            else {
-                panic!("coordinator cancellation must complete the Event attempt");
-            };
-            assert_eq!(outcome.disposition(), ContactDisposition::Cancelled);
-            harness.node.shutdown().await.expect("test node shutdown");
-            std::fs::remove_dir_all(harness.state).expect("test state cleanup");
         }
     }
 

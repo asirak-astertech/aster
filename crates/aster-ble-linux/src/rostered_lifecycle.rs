@@ -2974,8 +2974,9 @@ mod tests {
         future::pending,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicU8, Ordering},
+            atomic::{AtomicBool, AtomicU8, Ordering},
         },
+        task::Wake,
         time::{Duration, Instant},
     };
     use tokio::sync::{Notify, mpsc, oneshot};
@@ -3278,6 +3279,35 @@ mod tests {
         kind: DriverErrorKind,
     }
 
+    struct PendingConnectSockets {
+        dropped: Arc<AtomicBool>,
+    }
+
+    struct ConnectDropProbe(Arc<AtomicBool>);
+
+    impl Drop for ConnectDropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct AfterConnectDropWake {
+        connect_dropped: Arc<AtomicBool>,
+        observed_after_drop: AtomicBool,
+    }
+
+    impl Wake for AfterConnectDropWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if self.connect_dropped.load(Ordering::Acquire) {
+                self.observed_after_drop.store(true, Ordering::Release);
+            }
+        }
+    }
+
     struct RecordingAdmission {
         roles: Mutex<Vec<OrderedEventContactRole>>,
         peers: Mutex<Vec<[u8; 32]>>,
@@ -3495,6 +3525,37 @@ mod tests {
             _listener: &'a Self::Listener,
         ) -> crate::platform::socket::RosteredAcceptFuture<'a> {
             Box::pin(pending())
+        }
+    }
+
+    impl RosteredSocketFactory for PendingConnectSockets {
+        type Listener = ();
+
+        fn bind_dynamic_listener<'a>(
+            &'a self,
+            _controller: &'a ValidatedControllerConfig,
+        ) -> RosteredBindFuture<'a, Self::Listener> {
+            unreachable!("outbound-open cleanup test does not bind")
+        }
+
+        fn connect<'a>(
+            &'a self,
+            _controller: &'a ValidatedControllerConfig,
+            _locator: crate::CanonicalLocator,
+            _advertised_psm: u16,
+        ) -> crate::OpenFuture<'a> {
+            let dropped = self.dropped.clone();
+            Box::pin(async move {
+                let _drop_probe = ConnectDropProbe(dropped);
+                pending().await
+            })
+        }
+
+        fn accept<'a>(
+            &'a self,
+            _listener: &'a Self::Listener,
+        ) -> crate::platform::socket::RosteredAcceptFuture<'a> {
+            unreachable!("outbound-open cleanup test does not accept")
         }
     }
 
@@ -5204,6 +5265,71 @@ mod tests {
             opened.maximum_exchange_bytes(),
             RING1_MAXIMUM_EXCHANGE_BYTES
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_open_cancellation_drains_linux_connect_before_replying() {
+        let config = Arc::new(config());
+        let now = Instant::now();
+        let locator =
+            crate::CanonicalLocator::new(Address::new([2, 0, 0, 0, 0, 9]), AddressType::LeRandom)
+                .unwrap();
+        let record =
+            AsterRosterBeaconV1::encode(0x0083, [0x42; 16], config.discovery_credentials(), now)
+                .unwrap();
+        let mut candidates = DiscoveryAdmission::new();
+        assert_eq!(candidates.start_scan(now), crate::ScanStartOutcome::Started);
+        assert_eq!(
+            candidates.observe(locator, &record, config.discovery_credentials(), now),
+            ObservationOutcome::Accepted
+        );
+        let candidate = candidates.selected_candidate(now).unwrap();
+
+        let (mut backend, port) = crate::automatic_carrier::automatic_btle_carrier_channel(
+            crate::BtleAvailability::Available,
+        );
+        let (_, outbound, _) = port.into_parts();
+        let request_cancellation = crate::OpenCancellation::new();
+        let mut agent_open = Box::pin(outbound.open(request_cancellation.clone()));
+        assert!(futures::poll!(agent_open.as_mut()).is_pending());
+        let request = timeout(Duration::from_secs(1), backend.recv_outbound())
+            .await
+            .expect("automatic request must reach Linux")
+            .unwrap();
+
+        let connect_dropped = Arc::new(AtomicBool::new(false));
+        let sockets = Arc::new(PendingConnectSockets {
+            dropped: connect_dropped.clone(),
+        });
+        let ContactPhase::Active { mut work, .. } = ContactPhase::opening(
+            config,
+            sockets,
+            candidate,
+            OutboundAttemptOwner::Automatic(request),
+        ) else {
+            unreachable!("outbound opens are active phases");
+        };
+        assert!(futures::poll!(work.as_mut()).is_pending());
+
+        let reply_wake = Arc::new(AfterConnectDropWake {
+            connect_dropped: connect_dropped.clone(),
+            observed_after_drop: AtomicBool::new(false),
+        });
+        let reply_waker = std::task::Waker::from(reply_wake.clone());
+        let mut reply_context = std::task::Context::from_waker(&reply_waker);
+        assert!(agent_open.as_mut().poll(&mut reply_context).is_pending());
+
+        request_cancellation.cancel();
+        assert!(matches!(work.await, ContactAttemptOutcome::Cancelled));
+        assert!(connect_dropped.load(Ordering::Acquire));
+        assert!(reply_wake.observed_after_drop.load(Ordering::Acquire));
+        let Err(error) = timeout(Duration::from_secs(1), agent_open)
+            .await
+            .expect("automatic cancellation reply must be bounded")
+        else {
+            panic!("cancelled Linux open must fail");
+        };
+        assert_eq!(error.kind(), DriverErrorKind::Cancelled);
     }
 
     #[tokio::test]

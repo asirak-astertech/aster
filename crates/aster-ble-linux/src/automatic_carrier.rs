@@ -522,11 +522,6 @@ impl AutomaticBtleCarrierTestDriver {
 
 #[cfg(feature = "test-support")]
 impl AutomaticBtleCarrierTestRequest {
-    /// Waits until the production port cancellation reaches Linux ownership.
-    pub async fn wait_cancelled(&self) {
-        self.request.cancellation.cancelled().await;
-    }
-
     /// Completes with ambiguous socket-style unavailability.
     pub fn fail_ambiguous_unavailable(self) -> Result<(), ()> {
         self.request
