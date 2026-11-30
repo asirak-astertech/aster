@@ -5320,7 +5320,13 @@ mod tests {
         assert!(agent_open.as_mut().poll(&mut reply_context).is_pending());
 
         request_cancellation.cancel();
-        assert!(matches!(work.await, ContactAttemptOutcome::Cancelled));
+        let cleanup_outcome = timeout(
+            CONTACT_DRAIN_DEADLINE + Duration::from_secs(1),
+            work.as_mut(),
+        )
+        .await
+        .expect("cancelled Linux open cleanup must be bounded");
+        assert!(matches!(cleanup_outcome, ContactAttemptOutcome::Cancelled));
         assert!(connect_dropped.load(Ordering::Acquire));
         assert!(reply_wake.observed_after_drop.load(Ordering::Acquire));
         let Err(error) = timeout(Duration::from_secs(1), agent_open)
