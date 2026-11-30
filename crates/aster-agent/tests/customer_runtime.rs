@@ -1158,7 +1158,10 @@ mod btle {
         let expected_mission = mission.mission_authority_id();
         let (btle, control, automatic) = automatic_test_runtime(&fixture, "event-authority");
         let running = start_with_optional_btle(&fixture, btle).await;
-        let automatic = automatic.await.expect("automatic handle observed");
+        let automatic = tokio::time::timeout(Duration::from_secs(2), automatic)
+            .await
+            .expect("automatic handle observation deadline")
+            .expect("automatic handle observed");
 
         assert_eq!(
             publish_event_status(fixture.application(), fixture.token_bytes()).await,

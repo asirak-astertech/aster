@@ -272,9 +272,9 @@ member runs the automatic outbound schedule. The agent's private coordinator
 maps Linux readiness into the node's Event-adapter registration, consumes
 selector-issued outbound attempts, and hands inbound ordered contacts to the
 node. The Linux owner exposes carrier readiness plus outbound and inbound
-carrier operations. It can provide trusted evidence that its adapter or epoch
-is unavailable for coordinator reselection, but has no typed Event disposition
-or final-outcome handle; the agent coordinator and node retain that authority.
+carrier operations. It can provide trusted owner-proven outbound-unavailability
+evidence for coordinator reselection, but has no typed Event disposition or
+final-outcome handle; the agent coordinator and node retain that authority.
 The node retains durable custody, transport selection, and contact admission,
 while the generic node owns no BTLE cadence. A successful contact re-arms 60
 seconds after completion.
@@ -288,7 +288,8 @@ work remains durable.
 
 If no eligible transport is available, the node remains ready, publication
 remains durable, and the request waits for availability without polling. This
-schedule is Linux BTLE policy, not a wire protocol rule. The first profile
+automatic schedule is agent BTLE policy, not Linux BTLE or wire-protocol
+policy. The first profile
 accepts configured startup `Normal` and radio-inert `ReceiveOnly`; it rejects a
 live BTLE emission-policy change before either the node policy or BTLE owner
 changes. The operator must change validated configuration and restart the

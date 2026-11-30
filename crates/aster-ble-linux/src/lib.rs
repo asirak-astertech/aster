@@ -28,13 +28,13 @@ pub use automatic_carrier::{
     AutomaticBtleCarrierPort, AutomaticBtleCarrierReadiness, AutomaticBtleCarrierReadinessMonitor,
 };
 pub use config::{
-    AUTOMATIC_BTLE_INITIAL_AVAILABILITY_EPOCH, AutomaticRosteredSupervisorConfig,
-    BTLE_EVENT_MINIMUM_DIRECTIONAL_MTU_BYTES, ContactLimits, ControllerConfig, DriverConfig,
-    FixedRole, LinkConfig, OpenRequest, RING1_MAXIMUM_DEADLINE, RING1_MAXIMUM_EXCHANGE_BYTES,
-    RING1_MAXIMUM_FRAME_BYTES, RosteredAdapterConfig, RosteredDiscoveryConfig,
-    RosteredSupervisorConfig, SupervisorConfig, ValidatedAutomaticRosteredSupervisorConfig,
-    ValidatedConfig, ValidatedContactLimits, ValidatedControllerConfig, ValidatedLinkConfig,
-    ValidatedRosteredDiscoveryConfig, ValidatedRosteredSupervisorConfig, ValidatedSupervisorConfig,
+    AutomaticRosteredSupervisorConfig, BTLE_EVENT_MINIMUM_DIRECTIONAL_MTU_BYTES, ContactLimits,
+    ControllerConfig, DriverConfig, FixedRole, LinkConfig, OpenRequest, RING1_MAXIMUM_DEADLINE,
+    RING1_MAXIMUM_EXCHANGE_BYTES, RING1_MAXIMUM_FRAME_BYTES, RosteredAdapterConfig,
+    RosteredDiscoveryConfig, RosteredSupervisorConfig, SupervisorConfig,
+    ValidatedAutomaticRosteredSupervisorConfig, ValidatedConfig, ValidatedContactLimits,
+    ValidatedControllerConfig, ValidatedLinkConfig, ValidatedRosteredDiscoveryConfig,
+    ValidatedRosteredSupervisorConfig, ValidatedSupervisorConfig,
 };
 pub use controller::{
     AvailabilityReason, BTLE_OPERATOR_OUTPUT_CAPACITY, BtleAvailability, BtleCurrentStatus,
@@ -59,12 +59,9 @@ pub use platform::{
     open_contact_with_factory,
 };
 pub(crate) use policy::LifecycleCancellation;
-#[allow(deprecated)]
 pub use rostered_lifecycle::{
-    AutomaticBtleRegistrationError, LinuxRosteredBtleEventSupervisor, LinuxRosteredBtleSupervisor,
-    spawn_linux_rostered_btle_event_supervisor,
+    LinuxRosteredBtleSupervisor, spawn_linux_rostered_btle_event_supervisor,
     spawn_resolving_linux_rostered_btle_carrier_supervisor,
-    spawn_resolving_linux_rostered_btle_event_supervisor,
 };
 pub use stream::{NegotiatedMtu, SocketOpen};
 
@@ -77,31 +74,6 @@ pub mod test_support {
         automatic_carrier_test_channel,
     };
     pub use crate::rostered_lifecycle::{LinuxSupervisorTestTerminal, controlled_linux_supervisor};
-}
-
-#[cfg(test)]
-#[allow(deprecated)]
-mod compatibility_tests {
-    use super::*;
-    use aster_node::{EventAdapterRegistration, OrderedEventContactHandle};
-
-    type LegacyAutomaticSpawn = fn(
-        ValidatedAutomaticRosteredSupervisorConfig,
-        OrderedEventContactHandle,
-        EventAdapterRegistration,
-    ) -> Result<
-        (
-            LinuxRosteredBtleEventSupervisor,
-            tokio::sync::watch::Receiver<BtleCurrentStatus>,
-        ),
-        AutomaticBtleRegistrationError,
-    >;
-
-    #[test]
-    fn established_automatic_linux_exports_remain_source_compatible() {
-        assert_eq!(AUTOMATIC_BTLE_INITIAL_AVAILABILITY_EPOCH, 0);
-        let _: LegacyAutomaticSpawn = spawn_resolving_linux_rostered_btle_event_supervisor;
-    }
 }
 
 use std::{

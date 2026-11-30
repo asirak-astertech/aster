@@ -552,7 +552,19 @@ mod tests {
         CarrierPeerEvidence, ContactError, ContactErrorKind, ContactFuture, ContactPreflight,
         ContactRequestHandler, OrderedContact, TransientLocator,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        future::Future,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    const TEST_WAIT: Duration = Duration::from_secs(1);
+
+    async fn bounded<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(TEST_WAIT, future)
+            .await
+            .expect("automatic carrier test wait exceeded one second")
+    }
 
     struct TestOrderedContact {
         closes: Arc<AtomicUsize>,
@@ -643,9 +655,9 @@ mod tests {
             let outbound = outbound.clone();
             async move { outbound.open(OpenCancellation::new()).await }
         });
-        let request = backend.recv_outbound().await.unwrap();
+        let request = bounded(backend.recv_outbound()).await.unwrap();
 
-        let Err(second) = outbound.open(OpenCancellation::new()).await else {
+        let Err(second) = bounded(outbound.open(OpenCancellation::new())).await else {
             panic!("a second outbound request must be rejected");
         };
         assert_eq!(second.kind(), DriverErrorKind::Unavailable);
@@ -654,7 +666,7 @@ mod tests {
             DriverErrorKind::Transport,
             "test carrier failure",
         )));
-        let Err(first) = first.await.unwrap() else {
+        let Err(first) = bounded(first).await.unwrap() else {
             panic!("the backend failure must finish the first request");
         };
         assert_eq!(first.kind(), DriverErrorKind::Transport);
@@ -663,12 +675,12 @@ mod tests {
             let outbound = outbound.clone();
             async move { outbound.open(OpenCancellation::new()).await }
         });
-        let request = backend.recv_outbound().await.unwrap();
+        let request = bounded(backend.recv_outbound()).await.unwrap();
         assert!(request.complete_error(DriverError::new(
             DriverErrorKind::Transport,
             "next carrier failure",
         )));
-        let Err(next) = next.await.unwrap() else {
+        let Err(next) = bounded(next).await.unwrap() else {
             panic!("backend retirement must release the outbound permit");
         };
         assert_eq!(next.kind(), DriverErrorKind::Transport);
@@ -682,13 +694,13 @@ mod tests {
         let opened = outbound.open(cancellation.clone());
         tokio::pin!(opened);
         assert!(futures::poll!(&mut opened).is_pending());
-        let request = backend.recv_outbound().await.unwrap();
+        let request = bounded(backend.recv_outbound()).await.unwrap();
         let backend_cancellation = request.cancellation();
 
         cancellation.cancel();
-        backend_cancellation.cancelled().await;
+        bounded(backend_cancellation.cancelled()).await;
         assert!(futures::poll!(&mut opened).is_pending());
-        let Err(second) = outbound.open(OpenCancellation::new()).await else {
+        let Err(second) = bounded(outbound.open(OpenCancellation::new())).await else {
             panic!("backend retirement must retain single-request ownership");
         };
         assert_eq!(second.kind(), DriverErrorKind::Unavailable);
@@ -696,7 +708,7 @@ mod tests {
             DriverErrorKind::Transport,
             "late carrier result",
         )));
-        let Err(error) = opened.await else {
+        let Err(error) = bounded(opened.as_mut()).await else {
             panic!("a cancelled outbound request must fail");
         };
         assert_eq!(error.kind(), DriverErrorKind::Cancelled);
@@ -707,12 +719,12 @@ mod tests {
         let (mut backend, port) = activating_channel();
         let (_, outbound, _) = port.into_parts();
         let opened = tokio::spawn(async move { outbound.open(OpenCancellation::new()).await });
-        let request = backend.recv_outbound().await.unwrap();
+        let request = bounded(backend.recv_outbound()).await.unwrap();
         let cancellation = request.cancellation();
 
         opened.abort();
-        let _ = opened.await;
-        cancellation.cancelled().await;
+        let _ = bounded(opened).await;
+        bounded(cancellation.cancelled()).await;
     }
 
     #[tokio::test]
@@ -721,7 +733,7 @@ mod tests {
         let (_, outbound, _) = port.into_parts();
         drop(backend);
 
-        let Err(error) = outbound.open(OpenCancellation::new()).await else {
+        let Err(error) = bounded(outbound.open(OpenCancellation::new())).await else {
             panic!("a closed backend must fail the outbound request");
         };
         assert_eq!(error.kind(), DriverErrorKind::Unavailable);
@@ -733,13 +745,13 @@ mod tests {
         let (mut backend, port) = activating_channel();
         let (_, outbound, _) = port.into_parts();
         let opened = tokio::spawn(async move { outbound.open(OpenCancellation::new()).await });
-        let request = backend.recv_outbound().await.unwrap();
+        let request = bounded(backend.recv_outbound()).await.unwrap();
         assert!(request.complete_error(DriverError::new(
             DriverErrorKind::Unavailable,
             "ambiguous socket failure",
         )));
 
-        let Err(error) = opened.await.unwrap() else {
+        let Err(error) = bounded(opened).await.unwrap() else {
             panic!("an ambiguous backend failure must fail the open");
         };
         assert_eq!(error.kind(), DriverErrorKind::Unavailable);
@@ -761,7 +773,7 @@ mod tests {
         );
         assert_eq!(publisher.publish(BtleAvailability::Available), Ok(true));
 
-        let observed = readiness.changed().await.unwrap();
+        let observed = bounded(readiness.changed()).await.unwrap();
         assert_eq!(observed.availability(), BtleAvailability::Available);
         assert_eq!(observed.generation(), 3);
     }

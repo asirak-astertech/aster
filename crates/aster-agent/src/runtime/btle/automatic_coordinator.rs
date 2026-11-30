@@ -551,6 +551,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
+    const TEST_WAIT: Duration = Duration::from_secs(1);
+
+    async fn bounded<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(TEST_WAIT, future)
+            .await
+            .expect("automatic coordinator test wait exceeded one second")
+    }
+
     struct ClosingContact {
         closes: AtomicUsize,
         closed: Notify,
@@ -623,11 +631,11 @@ mod tests {
         cancel.send_replace(true);
         let erased: Arc<dyn OrderedContact> = contact.clone();
 
-        run_contact_to_completion(
+        bounded(run_contact_to_completion(
             erased,
             async move { work_contact.closed.notified().await },
             cancellation,
-        )
+        ))
         .await
         .unwrap();
 
@@ -640,7 +648,12 @@ mod tests {
         let open = std::future::ready(7_u8);
         let revocation = std::future::ready(());
         tokio::pin!(open, revocation);
-        let result = race_carrier_open(open.as_mut(), revocation.as_mut(), cancellation).await;
+        let result = bounded(race_carrier_open(
+            open.as_mut(),
+            revocation.as_mut(),
+            cancellation,
+        ))
+        .await;
 
         assert_eq!(result, CarrierOpenRace::Revoked);
     }
@@ -652,7 +665,12 @@ mod tests {
         let open = std::future::pending::<u8>();
         let revocation = std::future::pending::<()>();
         tokio::pin!(open, revocation);
-        let result = race_carrier_open(open.as_mut(), revocation.as_mut(), cancellation).await;
+        let result = bounded(race_carrier_open(
+            open.as_mut(),
+            revocation.as_mut(),
+            cancellation,
+        ))
+        .await;
 
         assert_eq!(result, CarrierOpenRace::Cancelled);
     }
@@ -674,7 +692,10 @@ mod tests {
         tokio::task::yield_now().await;
         release.send(()).unwrap();
 
-        assert_eq!(drain.await.unwrap(), Err(BtleRuntimeOwnerError::Cleanup));
+        assert_eq!(
+            bounded(drain).await.unwrap(),
+            Err(BtleRuntimeOwnerError::Cleanup)
+        );
         assert!(drained.load(Ordering::Acquire));
     }
 
@@ -695,7 +716,7 @@ mod tests {
         assert!(futures::poll!(&mut drain).is_pending());
         release.send(()).unwrap();
 
-        drain.await.unwrap();
+        bounded(drain.as_mut()).await.unwrap();
         assert!(drained.load(Ordering::Acquire));
     }
 
@@ -713,7 +734,7 @@ mod tests {
         assert!(futures::poll!(drain.as_mut()).is_pending());
 
         tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(drain.await, Ok(()));
+        assert_eq!(bounded(drain.as_mut()).await, Ok(()));
     }
 
     #[test]

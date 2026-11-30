@@ -28,12 +28,10 @@ use crate::{
 use aster_contact::OrderedContact;
 use aster_mesh::NodeId;
 use aster_node::{
-    ContactDisposition, ContactOutcome, ContactReason, EventAdapterRegistration, EventAdapterState,
-    EventTransportKind, MissionPeerExpectation, OrderedEventContactHandle, OrderedEventContactRole,
-    PeerReceipt,
+    ContactDisposition, ContactOutcome, ContactReason, MissionPeerExpectation,
+    OrderedEventContactHandle, OrderedEventContactRole, PeerReceipt,
 };
 use std::{
-    fmt,
     future::{Future, poll_fn},
     pin::Pin,
     sync::{
@@ -880,57 +878,6 @@ fn nonce_unavailable() -> DriverError {
     )
 }
 
-/// Closed reason an automatic BTLE registration was rejected before startup.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AutomaticBtleRegistrationError {
-    /// The paired registration belongs to another transport kind.
-    WrongTransport,
-    /// Automatic BTLE registration must begin at the fixed initial epoch.
-    InitialEpoch,
-    /// Automatic BTLE registration must begin unavailable.
-    InitialState,
-    /// The registration does not permit Event contacts.
-    NotEventCapable,
-}
-
-impl fmt::Display for AutomaticBtleRegistrationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::WrongTransport => "automatic BTLE registration has the wrong transport kind",
-            Self::InitialEpoch => "automatic BTLE registration has the wrong initial epoch",
-            Self::InitialState => "automatic BTLE registration must begin unavailable",
-            Self::NotEventCapable => "automatic BTLE registration is not Event-capable",
-        })
-    }
-}
-
-impl std::error::Error for AutomaticBtleRegistrationError {}
-
-fn validate_automatic_registration(
-    registration: &EventAdapterRegistration,
-) -> Result<(), AutomaticBtleRegistrationError> {
-    let snapshot = registration.initial_snapshot();
-    if snapshot.kind() != EventTransportKind::BLE_L2CAP_V1 {
-        return Err(AutomaticBtleRegistrationError::WrongTransport);
-    }
-    if snapshot.availability_epoch() != crate::AUTOMATIC_BTLE_INITIAL_AVAILABILITY_EPOCH {
-        return Err(AutomaticBtleRegistrationError::InitialEpoch);
-    }
-    if snapshot.state() != EventAdapterState::Unavailable {
-        return Err(AutomaticBtleRegistrationError::InitialState);
-    }
-    if !snapshot.event_capable() {
-        return Err(AutomaticBtleRegistrationError::NotEventCapable);
-    }
-    Ok(())
-}
-
-struct LegacyAutomaticEventCustody {
-    _carrier: crate::AutomaticBtleCarrierPort,
-    _contacts: OrderedEventContactHandle,
-    _registration: EventAdapterRegistration,
-}
-
 /// Owned unattended Linux rostered-BTLE lifecycle.
 pub struct LinuxRosteredBtleSupervisor {
     availability: watch::Receiver<crate::BtleAvailability>,
@@ -939,27 +886,38 @@ pub struct LinuxRosteredBtleSupervisor {
     platform_owner: Arc<PlatformOwner>,
     output: crate::BtleOperatorOutput,
     failure_park: Option<(Arc<AvailabilityFence>, UnavailableAvailabilityPublisher)>,
-    legacy_event_custody: Option<LegacyAutomaticEventCustody>,
     task: Option<JoinHandle<Result<(), SupervisorError>>>,
     abort_on_unconfirmed_cleanup: bool,
 }
-
-/// Compatibility name for the established Linux Event-supervisor owner.
-#[deprecated(note = "use LinuxRosteredBtleSupervisor")]
-pub type LinuxRosteredBtleEventSupervisor = LinuxRosteredBtleSupervisor;
 
 /// Completion control for a deterministic production supervisor owner.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub struct LinuxSupervisorTestTerminal {
-    terminal: oneshot::Sender<Result<(), SupervisorError>>,
+    terminal: Option<oneshot::Sender<Result<(), SupervisorError>>>,
+    cancellation: watch::Receiver<bool>,
+    cleanup_release: Option<oneshot::Sender<()>>,
 }
 
 #[cfg(feature = "test-support")]
 impl LinuxSupervisorTestTerminal {
     /// Finishes the controlled production supervisor task.
-    pub fn finish(self, result: Result<(), SupervisorError>) -> Result<(), ()> {
-        self.terminal.send(result).map_err(|_| ())
+    pub fn finish(mut self, result: Result<(), SupervisorError>) -> Result<(), ()> {
+        self.terminal.take().ok_or(())?.send(result).map_err(|_| ())
+    }
+
+    /// Observes cancellation delivered through the production supervisor API.
+    pub fn cancellation(&self) -> watch::Receiver<bool> {
+        self.cancellation.clone()
+    }
+
+    /// Releases cleanup after a production cancellation has been observed.
+    pub fn release_cleanup(mut self) -> Result<(), ()> {
+        self.cleanup_release
+            .take()
+            .ok_or(())?
+            .send(())
+            .map_err(|_| ())
     }
 }
 
@@ -980,26 +938,39 @@ pub fn controlled_linux_supervisor() -> (
     let (_availability_updates, availability) = watch::channel(initial);
     let (completion_updates, completion) = watch::channel(false);
     let (terminal, terminal_result) = oneshot::channel();
+    let supervisor_cancellation = LifecycleCancellation::new();
+    let task_cancellation = supervisor_cancellation.clone();
+    let (cancellation_seen_updates, cancellation_seen) = watch::channel(false);
+    let (cleanup_release, cleanup_released) = oneshot::channel();
     let task = tokio::spawn(async move {
         let _completion = CompletionOnDrop(completion_updates);
-        terminal_result
-            .await
-            .unwrap_or(Err(SupervisorError::TaskStopped))
+        tokio::select! {
+            biased;
+            result = terminal_result => result.unwrap_or(Err(SupervisorError::TaskStopped)),
+            () = task_cancellation.cancelled() => {
+                cancellation_seen_updates.send_replace(true);
+                let _ = cleanup_released.await;
+                Ok(())
+            }
+        }
     });
     (
         LinuxRosteredBtleSupervisor {
             availability,
             completion,
-            cancellation: LifecycleCancellation::new(),
+            cancellation: supervisor_cancellation,
             platform_owner: Arc::new(PlatformOwner::default()),
             output,
             failure_park: None,
-            legacy_event_custody: None,
             task: Some(task),
             abort_on_unconfirmed_cleanup: true,
         },
         status,
-        LinuxSupervisorTestTerminal { terminal },
+        LinuxSupervisorTestTerminal {
+            terminal: Some(terminal),
+            cancellation: cancellation_seen,
+            cleanup_release: Some(cleanup_release),
+        },
     )
 }
 
@@ -1559,45 +1530,12 @@ pub fn spawn_resolving_linux_rostered_btle_carrier_supervisor(
             platform_owner,
             output,
             failure_park: Some(failure_park),
-            legacy_event_custody: None,
             task: Some(task),
             abort_on_unconfirmed_cleanup: false,
         },
         status,
         port,
     )
-}
-
-/// Starts the established automatic Linux Event-supervisor facade.
-///
-/// New integrations should compose the carrier supervisor with the agent
-/// coordinator. This compatibility entry point deliberately keeps the paired
-/// Event registration unavailable while Linux owns only controller, discovery,
-/// socket, and carrier lifecycle.
-#[deprecated(
-    note = "compose spawn_resolving_linux_rostered_btle_carrier_supervisor with the agent coordinator"
-)]
-#[allow(deprecated)]
-pub fn spawn_resolving_linux_rostered_btle_event_supervisor(
-    config: ValidatedAutomaticRosteredSupervisorConfig,
-    contacts: OrderedEventContactHandle,
-    registration: EventAdapterRegistration,
-) -> Result<
-    (
-        LinuxRosteredBtleEventSupervisor,
-        watch::Receiver<crate::BtleCurrentStatus>,
-    ),
-    AutomaticBtleRegistrationError,
-> {
-    validate_automatic_registration(&registration)?;
-    let (mut supervisor, status, carrier) =
-        spawn_resolving_linux_rostered_btle_carrier_supervisor(config);
-    supervisor.legacy_event_custody = Some(LegacyAutomaticEventCustody {
-        _carrier: carrier,
-        _contacts: contacts,
-        _registration: registration,
-    });
-    Ok((supervisor, status))
 }
 
 async fn run_automatic_resolver_owner<T, F>(
@@ -1697,7 +1635,6 @@ fn spawn_rostered_btle_event_supervisor(
         platform_owner,
         output,
         failure_park: None,
-        legacy_event_custody: None,
         task: Some(task),
         abort_on_unconfirmed_cleanup: true,
     }
@@ -2965,13 +2902,12 @@ mod tests {
     };
     use aster_contact::OrderedContact;
     use aster_node::{
-        AutomaticEventTransportHandle, ContactOutcome, EventAdapterSnapshot,
-        MissionPeerExpectation, OrderedEventContactRole, PeerReceipt,
+        ContactOutcome, MissionPeerExpectation, OrderedEventContactRole, PeerReceipt,
     };
     use bluer::{Address, AddressType};
     use std::{
         collections::VecDeque,
-        future::pending,
+        future::{Future, pending},
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicU8, Ordering},
@@ -2981,69 +2917,16 @@ mod tests {
     };
     use tokio::sync::{Notify, mpsc, oneshot};
 
-    fn config() -> ValidatedRosteredSupervisorConfig {
-        config_with_ids([0x11; 32], [0x22; 32])
+    const TEST_WAIT: Duration = Duration::from_secs(1);
+
+    async fn bounded<T>(future: impl Future<Output = T>) -> T {
+        timeout(TEST_WAIT, future)
+            .await
+            .expect("rostered lifecycle test wait exceeded one second")
     }
 
-    #[test]
-    fn automatic_registration_validation_preserves_established_rejections() {
-        let cases = [
-            (
-                EventAdapterSnapshot::new(
-                    EventTransportKind::IROH_QUIC_V1,
-                    0,
-                    EventAdapterState::Unavailable,
-                    true,
-                    7,
-                ),
-                AutomaticBtleRegistrationError::WrongTransport,
-            ),
-            (
-                EventAdapterSnapshot::new(
-                    EventTransportKind::BLE_L2CAP_V1,
-                    1,
-                    EventAdapterState::Unavailable,
-                    true,
-                    7,
-                ),
-                AutomaticBtleRegistrationError::InitialEpoch,
-            ),
-            (
-                EventAdapterSnapshot::new(
-                    EventTransportKind::BLE_L2CAP_V1,
-                    0,
-                    EventAdapterState::Available,
-                    true,
-                    7,
-                ),
-                AutomaticBtleRegistrationError::InitialState,
-            ),
-            (
-                EventAdapterSnapshot::new(
-                    EventTransportKind::BLE_L2CAP_V1,
-                    0,
-                    EventAdapterState::Unavailable,
-                    false,
-                    7,
-                ),
-                AutomaticBtleRegistrationError::NotEventCapable,
-            ),
-        ];
-
-        for (snapshot, expected) in cases {
-            let handle = AutomaticEventTransportHandle::new();
-            let registration = handle.register_paired(snapshot).unwrap();
-
-            assert_eq!(
-                validate_automatic_registration(&registration),
-                Err(expected)
-            );
-            drop(registration);
-            assert!(
-                handle.register_paired(snapshot).is_some(),
-                "rejected registration must release its lease"
-            );
-        }
+    fn config() -> ValidatedRosteredSupervisorConfig {
+        config_with_ids([0x11; 32], [0x22; 32])
     }
 
     fn config_with_ids(
@@ -3133,7 +3016,7 @@ mod tests {
         let mut mode = EpochContactMode::automatic(backend);
 
         let AutomaticCarrierRequestEvent::Received(Some(request)) =
-            mode.next_automatic_carrier_event().await
+            bounded(mode.next_automatic_carrier_event()).await
         else {
             panic!("automatic carrier request must reach the Linux owner");
         };
@@ -3141,7 +3024,7 @@ mod tests {
         assert_eq!(listener.role(), FixedRole::Listener);
         assert!(!mode.accept_carrier_request(&listener, request));
 
-        let Err(error) = opened.await.unwrap() else {
+        let Err(error) = bounded(opened).await.unwrap() else {
             panic!("listener must reject an outbound carrier request");
         };
         assert_eq!(error.kind(), DriverErrorKind::Unavailable);
@@ -3878,7 +3761,6 @@ mod tests {
             platform_owner,
             output: crate::BtleOperatorOutput::discard(),
             failure_park: None,
-            legacy_event_custody: None,
             task: Some(task),
             abort_on_unconfirmed_cleanup: true,
         }
@@ -4070,7 +3952,6 @@ mod tests {
             platform_owner: Arc::new(PlatformOwner::default()),
             output: crate::BtleOperatorOutput::discard(),
             failure_park: None,
-            legacy_event_custody: None,
             task: Some(tokio::spawn(async move {
                 let _secret_owner = secret_owner;
                 task_cancellation.cancelled().await;
@@ -4342,10 +4223,10 @@ mod tests {
         });
 
         drop(status_updates);
-        completion.changed().await.unwrap();
+        bounded(completion.changed()).await.unwrap();
         assert!(*completion.borrow_and_update());
         assert_eq!(
-            task.await.unwrap(),
+            bounded(task).await.unwrap(),
             Err(SupervisorError::PlatformCleanupUnconfirmed)
         );
     }
@@ -4450,7 +4331,10 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(5)).await;
 
-        assert_eq!(task.await.unwrap(), Err(SupervisorError::TaskStopped));
+        assert_eq!(
+            bounded(task).await.unwrap(),
+            Err(SupervisorError::TaskStopped)
+        );
         assert_eq!(shutdown_completed.load(Ordering::Acquire), 1);
         assert_eq!(secret_drops.load(Ordering::Acquire), 1);
     }
@@ -5413,11 +5297,11 @@ mod tests {
             .await
         });
 
-        started.notified().await;
+        bounded(started.notified()).await;
         cancellation.cancel();
 
         assert!(matches!(
-            task.await.unwrap(),
+            bounded(task).await.unwrap(),
             ContactAttemptOutcome::Cancelled
         ));
         assert_eq!(drained.load(Ordering::SeqCst), 1);
@@ -5454,7 +5338,7 @@ mod tests {
             .await
         });
 
-        started.notified().await;
+        bounded(started.notified()).await;
         cancellation.cancel();
         let outcome = timeout(Duration::from_secs(6), task)
             .await
@@ -6112,14 +5996,18 @@ mod tests {
             cancellation.clone(),
         ));
 
-        discovery.scan_started.notified().await;
-        send_automatic_observation(&discovery, config.as_ref(), locator).await;
+        bounded(discovery.scan_started.notified()).await;
+        bounded(send_automatic_observation(
+            &discovery,
+            config.as_ref(),
+            locator,
+        ))
+        .await;
         assert_eq!(
-            readiness.changed().await.unwrap().availability(),
+            bounded(readiness.changed()).await.unwrap().availability(),
             crate::BtleAvailability::Available
         );
-        let first = outbound
-            .open(crate::OpenCancellation::new())
+        let first = bounded(outbound.open(crate::OpenCancellation::new()))
             .await
             .unwrap()
             .into_contact();
@@ -6131,12 +6019,12 @@ mod tests {
         assert_eq!(sockets.connected.lock().unwrap().len(), 1);
 
         first.close();
-        let second = second.await.unwrap().into_contact();
+        let second = bounded(second.as_mut()).await.unwrap().into_contact();
         assert_eq!(sockets.connected.lock().unwrap().len(), 2);
         second.close();
 
         cancellation.cancel();
-        task.await.unwrap().unwrap();
+        bounded(task).await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -6183,19 +6071,24 @@ mod tests {
             cancellation.clone(),
         ));
 
-        discovery.scan_started.notified().await;
-        send_automatic_observation(&discovery, config.as_ref(), locator).await;
-        let available = readiness.changed().await.unwrap();
+        bounded(discovery.scan_started.notified()).await;
+        bounded(send_automatic_observation(
+            &discovery,
+            config.as_ref(),
+            locator,
+        ))
+        .await;
+        let available = bounded(readiness.changed()).await.unwrap();
         assert_eq!(available.availability(), crate::BtleAvailability::Available);
 
-        let Err(error) = outbound.open(crate::OpenCancellation::new()).await else {
+        let Err(error) = bounded(outbound.open(crate::OpenCancellation::new())).await else {
             panic!("failed candidate must not produce a carrier");
         };
         assert_eq!(error.kind(), DriverErrorKind::Transport);
         let unavailable = tokio::time::timeout(Duration::from_secs(1), readiness.changed()).await;
 
         cancellation.cancel();
-        task.await.unwrap().unwrap();
+        bounded(task).await.unwrap().unwrap();
         assert_eq!(sockets.connected.load(Ordering::Acquire), 1);
         assert_eq!(
             unavailable
@@ -6250,26 +6143,36 @@ mod tests {
             cancellation.clone(),
         ));
 
-        discovery.scan_started.notified().await;
-        send_automatic_observation_with_nonce(&discovery, config.as_ref(), locator, [0x74; 16])
-            .await;
+        bounded(discovery.scan_started.notified()).await;
+        bounded(send_automatic_observation_with_nonce(
+            &discovery,
+            config.as_ref(),
+            locator,
+            [0x74; 16],
+        ))
+        .await;
         assert_eq!(
-            readiness.changed().await.unwrap().availability(),
+            bounded(readiness.changed()).await.unwrap().availability(),
             crate::BtleAvailability::Available
         );
-        let Err(first_open) = outbound.open(crate::OpenCancellation::new()).await else {
+        let Err(first_open) = bounded(outbound.open(crate::OpenCancellation::new())).await else {
             panic!("the failing carrier must not open");
         };
         assert_eq!(first_open.kind(), DriverErrorKind::Transport);
         assert!(matches!(
-            readiness.changed().await.unwrap().availability(),
+            bounded(readiness.changed()).await.unwrap().availability(),
             crate::BtleAvailability::Unavailable(_)
         ));
 
         tokio::time::advance(portable_scan_idle_interval()).await;
-        discovery.scan_started.notified().await;
-        send_automatic_observation_with_nonce(&discovery, config.as_ref(), locator, [0x75; 16])
-            .await;
+        bounded(discovery.scan_started.notified()).await;
+        bounded(send_automatic_observation_with_nonce(
+            &discovery,
+            config.as_ref(),
+            locator,
+            [0x75; 16],
+        ))
+        .await;
         tokio::task::yield_now().await;
         assert!(
             tokio::time::timeout(Duration::from_millis(20), readiness.changed())
@@ -6289,7 +6192,7 @@ mod tests {
         assert_eq!(open.kind(), DriverErrorKind::Unavailable);
 
         cancellation.cancel();
-        task.await.unwrap().unwrap();
+        bounded(task).await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -6326,21 +6229,27 @@ mod tests {
             cancellation.clone(),
         ));
 
-        discovery.scan_started.notified().await;
-        send_automatic_observation(&discovery, config.as_ref(), locator).await;
+        bounded(discovery.scan_started.notified()).await;
+        bounded(send_automatic_observation(
+            &discovery,
+            config.as_ref(),
+            locator,
+        ))
+        .await;
         let (stream, _peer) = tokio::io::duplex(4096);
-        accepted
-            .send(
+        bounded(
+            accepted.send(
                 SocketOpen::with_observed_mtu(Box::new(stream), 128, 96)
                     .map(|opened| (AcceptedSocket::ready(opened), locator)),
-            )
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .unwrap();
 
-        let contact = inbound.recv().await.unwrap().into_contact();
+        let contact = bounded(inbound.recv()).await.unwrap().into_contact();
         assert_eq!(contact.peer_evidence().stable_carrier_id(), None);
         contact.close();
         cancellation.cancel();
-        task.await.unwrap().unwrap();
+        bounded(task).await.unwrap().unwrap();
     }
 }

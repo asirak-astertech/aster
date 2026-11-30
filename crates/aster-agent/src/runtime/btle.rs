@@ -451,11 +451,6 @@ impl BtleRuntimeStartup {
                 validate_active_authority(&authority, scope, node)?;
                 let credentials = adopt_discovery_credentials(material)?;
                 let selected_events = node.selected_events();
-                let role = match selected_events.identity().cmp(&policy.peer()) {
-                    std::cmp::Ordering::Less => FixedRole::Initiator,
-                    std::cmp::Ordering::Greater => FixedRole::Listener,
-                    std::cmp::Ordering::Equal => return Err(BtleRuntimeOwnerError::Startup),
-                };
                 let config = AutomaticRosteredSupervisorConfig {
                     controller_policy: ControllerAdmissionPolicy::default(),
                     controller_probe_limits: ControllerProbeLimits::new(
@@ -477,6 +472,7 @@ impl BtleRuntimeStartup {
                 }
                 .validate()
                 .map_err(|_| BtleRuntimeOwnerError::Startup)?;
+                let role = config.role();
                 let owner = start_owner(
                     config,
                     registration,
@@ -1291,10 +1287,10 @@ async fn forward_combined_completion(
     mut coordinator: tokio::sync::watch::Receiver<bool>,
     completion: tokio::sync::watch::Sender<bool>,
 ) {
-    tokio::join!(
-        wait_for_runtime_completion(&mut supervisor),
-        wait_for_runtime_completion(&mut coordinator),
-    );
+    tokio::select! {
+        () = wait_for_runtime_completion(&mut supervisor) => {}
+        () = wait_for_runtime_completion(&mut coordinator) => {}
+    }
     completion.send_replace(true);
 }
 
@@ -1610,7 +1606,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn production_linux_owner_waits_for_linux_after_coordinator_terminal() {
+        async fn coordinator_terminal_cancels_linux_before_authority_is_released() {
             let Harness {
                 state,
                 node,
@@ -1618,23 +1614,34 @@ mod tests {
                 driver,
                 ..
             } = Harness::start("combined-owner").await;
-            let mut coordinator_completion = coordinator.completion();
             let (supervisor, status, terminal) =
                 aster_ble_linux::test_support::controlled_linux_supervisor();
-            let owner = LinuxAutomaticBtleRuntimeOwner::start(supervisor, status, coordinator);
+            let mut linux_cancellation = terminal.cancellation();
+            let aggregate = LinuxAutomaticBtleRuntimeOwner::start(supervisor, status, coordinator);
+            let authority_dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let owner = AuthorityBtleRuntimeOwner::start_with_interval(
+                Box::new(aggregate),
+                (),
+                Box::new(FailingContinuity {
+                    resampled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    dropped: authority_dropped.clone(),
+                }),
+                BTLE_CLOCK_CONTINUITY_INTERVAL,
+            );
             let mut owner_completion = owner.completion();
 
             drop(driver);
-            bounded(coordinator_completion.changed()).await.unwrap();
-            assert!(*coordinator_completion.borrow_and_update());
+            bounded(wait_for_runtime_completion(&mut linux_cancellation)).await;
+            assert!(!authority_dropped.load(std::sync::atomic::Ordering::Acquire));
             assert!(!*owner_completion.borrow_and_update());
 
-            terminal.finish(Ok(())).expect("finish Linux supervisor");
-            bounded(owner_completion.changed()).await.unwrap();
-            assert!(*owner_completion.borrow_and_update());
-            bounded(Box::new(owner).join())
-                .await
-                .expect("combined owner join");
+            terminal.release_cleanup().expect("release Linux cleanup");
+            bounded(wait_for_runtime_completion(&mut owner_completion)).await;
+            assert!(authority_dropped.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(
+                bounded(Box::new(owner).join()).await,
+                Err(BtleRuntimeOwnerError::Cleanup)
+            );
             bounded(node.shutdown()).await.expect("test node shutdown");
             std::fs::remove_dir_all(state).expect("test state cleanup");
         }
@@ -2052,28 +2059,6 @@ mod tests {
             Box::new(owner).join().await,
             Err(BtleRuntimeOwnerError::RestartRequired)
         );
-    }
-
-    #[cfg(all(feature = "systemd-provider", target_os = "linux"))]
-    #[tokio::test]
-    async fn combined_linux_completion_waits_for_both_owned_components() {
-        let (supervisor_done, supervisor_completion) = tokio::sync::watch::channel(false);
-        let (coordinator_done, coordinator_completion) = tokio::sync::watch::channel(false);
-        let (combined_done, mut combined_completion) = tokio::sync::watch::channel(false);
-        let forwarder = tokio::spawn(forward_combined_completion(
-            supervisor_completion,
-            coordinator_completion,
-            combined_done,
-        ));
-
-        coordinator_done.send_replace(true);
-        tokio::task::yield_now().await;
-        assert!(!*combined_completion.borrow_and_update());
-
-        supervisor_done.send_replace(true);
-        combined_completion.changed().await.unwrap();
-        assert!(*combined_completion.borrow_and_update());
-        forwarder.await.unwrap();
     }
 
     #[cfg(all(feature = "systemd-provider", target_os = "linux"))]
