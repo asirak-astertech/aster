@@ -236,13 +236,12 @@ impl DiscoveryAdmission {
     /// Removes a failed current candidate and records its exact locator/PSM.
     pub fn invalidate_after_open_failure(&mut self, candidate: DiscoveryCandidate, now: Instant) {
         let locator = candidate.locator.to_transient();
-        if let Some(current) = self.inner_mut().candidate(&locator, now) {
-            if current.listener_psm() == candidate.listener_psm
-                && current.generation() == candidate.generation
-                && current.nonce() == candidate.nonce
-            {
-                self.inner_mut().invalidate_after_open_failure(current, now);
-            }
+        if let Some(current) = self.inner_mut().candidate(&locator, now)
+            && current.listener_psm() == candidate.listener_psm
+            && current.generation() == candidate.generation
+            && current.nonce() == candidate.nonce
+        {
+            self.inner_mut().invalidate_after_open_failure(current, now);
         }
     }
 

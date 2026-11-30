@@ -523,24 +523,24 @@ impl AutomaticBtleCarrierTestDriver {
 #[cfg(feature = "test-support")]
 impl AutomaticBtleCarrierTestRequest {
     /// Completes with ambiguous socket-style unavailability.
-    pub fn fail_ambiguous_unavailable(self) -> Result<(), ()> {
+    pub fn fail_ambiguous_unavailable(self) -> Result<(), &'static str> {
         self.request
             .complete_error(DriverError::new(
                 DriverErrorKind::Unavailable,
                 "test ambiguous socket unavailability",
             ))
             .then_some(())
-            .ok_or(())
+            .ok_or("outbound request receiver closed")
     }
 
     /// Completes with carrier-owner-proven adapter/epoch absence.
-    pub fn fail_owner_unavailable(self) -> Result<(), ()> {
+    pub fn fail_owner_unavailable(self) -> Result<(), &'static str> {
         self.request
             .complete_error(DriverError::owner_unavailable(
                 "test carrier owner unavailable",
             ))
             .then_some(())
-            .ok_or(())
+            .ok_or("outbound request receiver closed")
     }
 }
 

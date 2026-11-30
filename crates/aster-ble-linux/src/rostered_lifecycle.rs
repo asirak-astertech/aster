@@ -902,8 +902,12 @@ pub struct LinuxSupervisorTestTerminal {
 #[cfg(feature = "test-support")]
 impl LinuxSupervisorTestTerminal {
     /// Finishes the controlled production supervisor task.
-    pub fn finish(mut self, result: Result<(), SupervisorError>) -> Result<(), ()> {
-        self.terminal.take().ok_or(())?.send(result).map_err(|_| ())
+    pub fn finish(mut self, result: Result<(), SupervisorError>) -> Result<(), &'static str> {
+        self.terminal
+            .take()
+            .ok_or("supervisor completion terminal missing")?
+            .send(result)
+            .map_err(|_| "supervisor completion receiver closed")
     }
 
     /// Observes cancellation delivered through the production supervisor API.
@@ -912,12 +916,12 @@ impl LinuxSupervisorTestTerminal {
     }
 
     /// Releases cleanup after a production cancellation has been observed.
-    pub fn release_cleanup(mut self) -> Result<(), ()> {
+    pub fn release_cleanup(mut self) -> Result<(), &'static str> {
         self.cleanup_release
             .take()
-            .ok_or(())?
+            .ok_or("supervisor cleanup release terminal missing")?
             .send(())
-            .map_err(|_| ())
+            .map_err(|_| "supervisor cleanup release receiver closed")
     }
 }
 

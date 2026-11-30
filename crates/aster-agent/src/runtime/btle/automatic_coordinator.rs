@@ -30,8 +30,7 @@ const COORDINATOR_DRAIN_DEADLINE: Duration = Duration::from_secs(7);
 struct ReadinessMappingError;
 
 struct ReadinessEpochMapping {
-    linux_generation: u64,
-    linux_availability: BtleAvailability,
+    linux_observation: Option<(u64, BtleAvailability)>,
     event_epoch: u64,
     event_available: bool,
     parked: bool,
@@ -40,10 +39,7 @@ struct ReadinessEpochMapping {
 impl ReadinessEpochMapping {
     const fn new() -> Self {
         Self {
-            linux_generation: 0,
-            linux_availability: BtleAvailability::Unavailable(
-                aster_ble_linux::AvailabilityReason::BluezUnavailable,
-            ),
+            linux_observation: None,
             event_epoch: INITIAL_EVENT_AVAILABILITY_EPOCH,
             event_available: false,
             parked: false,
@@ -56,33 +52,40 @@ impl ReadinessEpochMapping {
         availability: BtleAvailability,
         can_originate: bool,
     ) -> Result<Option<(u64, bool)>, ReadinessMappingError> {
-        if generation == self.linux_generation {
-            return if self.linux_availability == availability {
-                Ok(None)
-            } else {
-                Err(ReadinessMappingError)
-            };
-        }
-        if self.linux_generation.checked_add(1) != Some(generation) {
-            return Err(ReadinessMappingError);
-        }
-        self.linux_generation = generation;
-        self.linux_availability = availability;
+        let newer_observation = match self.linux_observation {
+            None => false,
+            Some((current_generation, current_availability)) => {
+                if generation < current_generation {
+                    return Err(ReadinessMappingError);
+                }
+                if generation == current_generation {
+                    return if current_availability == availability {
+                        Ok(None)
+                    } else {
+                        Err(ReadinessMappingError)
+                    };
+                }
+                true
+            }
+        };
+        self.linux_observation = Some((generation, availability));
         let available =
             !self.parked && can_originate && availability == BtleAvailability::Available;
-        self.transition_event(available)
+        let coalesced_loss = newer_observation && self.event_available && available;
+        self.transition_event(available, coalesced_loss)
     }
 
     fn park_unavailable(&mut self) -> Result<Option<(u64, bool)>, ReadinessMappingError> {
         self.parked = true;
-        self.transition_event(false)
+        self.transition_event(false, false)
     }
 
     fn transition_event(
         &mut self,
         available: bool,
+        force_epoch: bool,
     ) -> Result<Option<(u64, bool)>, ReadinessMappingError> {
-        if available == self.event_available {
+        if !force_epoch && available == self.event_available {
             return Ok(None);
         }
         let epoch = self
@@ -851,22 +854,29 @@ mod tests {
     }
 
     #[test]
-    fn readiness_generation_gap_fails_closed() {
+    fn readiness_generation_coalescing_advances_the_current_event_epoch() {
         let mut mapping = ReadinessEpochMapping::new();
         assert_eq!(
             mapping.observe(3, BtleAvailability::Available, true),
-            Err(ReadinessMappingError)
-        );
-        assert_eq!(
-            mapping.observe(1, BtleAvailability::Available, true),
             Ok(Some((1, true)))
         );
-
         assert_eq!(
-            mapping.observe(3, BtleAvailability::Available, true),
+            mapping.observe(5, BtleAvailability::Available, true),
+            Ok(Some((2, true)))
+        );
+        assert_eq!(
+            mapping.observe(4, BtleAvailability::Available, true),
             Err(ReadinessMappingError)
         );
-        assert_eq!(mapping.park_unavailable(), Ok(Some((2, false))));
+        assert_eq!(
+            mapping.observe(
+                5,
+                BtleAvailability::Unavailable(AvailabilityReason::BluezUnavailable),
+                true,
+            ),
+            Err(ReadinessMappingError)
+        );
+        assert_eq!(mapping.park_unavailable(), Ok(Some((3, false))));
         assert_eq!(mapping.park_unavailable(), Ok(None));
     }
 
