@@ -464,7 +464,10 @@ cargo test -p asterctl --test cli
 cargo test -p aster-agent config
 ```
 
-### Task 7: Proof before first push
+### Task 7: Proof before an implementation push
+
+This gate does not block the reviewed parked backup push allowed above. It
+blocks all implementation pushes, PRs, and merges.
 
 Files:
 

@@ -272,6 +272,7 @@ data frames.
   extension ID in the authenticated capability offer. The performance proof
   includes that cost.
 - Complete the real two-node run, multi-hop run, crash test, and performance
-  proof before the first push.
+  proof before an implementation push. A reviewed parked backup push is the
+  only exception.
 - Architecture, UX, security, performance, and AI-slop reviews pass before
   implementation and for every signed commit.
