@@ -11,6 +11,7 @@ const CRITICAL_ID_MASK: u16 = 0x8000;
 const SEMANTIC_PROTOCOL_V7: u16 = 7;
 const SEMANTIC_PROTOCOL_V8: u16 = 8;
 const SEMANTIC_PROTOCOL_V9: u16 = 9;
+pub const BLOB_PROGRESS_CONTROL_V1_EXTENSION_ID: u16 = 0x0100;
 pub const PROFILE5_MAX_CANONICAL_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Fixed application transfer lanes covered by profile negotiation.
@@ -169,7 +170,10 @@ impl TransferProfileOfferV1 {
                 ),
                 (
                     TransferLaneId::Blob as u16,
-                    vec![TransferProfileId::BlobStreamV1 as u16],
+                    vec![
+                        BLOB_PROGRESS_CONTROL_V1_EXTENSION_ID,
+                        TransferProfileId::BlobStreamV1 as u16,
+                    ],
                 ),
                 (
                     TransferLaneId::Record as u16,
@@ -359,6 +363,7 @@ impl TransferProfileOfferV1 {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NegotiatedTransferProfiles {
     lanes: Vec<(TransferLaneId, Vec<TransferProfileId>)>,
+    blob_progress_control_v1: bool,
 }
 
 impl NegotiatedTransferProfiles {
@@ -374,6 +379,10 @@ impl NegotiatedTransferProfiles {
             .iter()
             .find(|(candidate, _)| *candidate == lane)
             .is_some_and(|(_, profiles)| profiles.contains(&profile))
+    }
+
+    pub const fn supports_blob_progress_control_v1(&self) -> bool {
+        self.blob_progress_control_v1
     }
 
     #[doc(hidden)]
@@ -417,7 +426,14 @@ pub fn negotiate_transfer_profiles(
         }
         lanes.push((lane, common));
     }
-    Ok(NegotiatedTransferProfiles { lanes })
+    let blob_progress_control_v1 = raw_profiles_for(initiator, TransferLaneId::Blob)
+        .contains(&BLOB_PROGRESS_CONTROL_V1_EXTENSION_ID)
+        && raw_profiles_for(responder, TransferLaneId::Blob)
+            .contains(&BLOB_PROGRESS_CONTROL_V1_EXTENSION_ID);
+    Ok(NegotiatedTransferProfiles {
+        lanes,
+        blob_progress_control_v1,
+    })
 }
 
 pub fn negotiate_transfer_profiles_for_semantic_version(
@@ -480,6 +496,14 @@ fn profiles_for(
                 ))
             }
         })
+}
+
+fn raw_profiles_for(offer: &TransferProfileOfferV1, lane: TransferLaneId) -> &[u16] {
+    offer
+        .lanes
+        .iter()
+        .find(|(candidate, _)| *candidate == lane as u16)
+        .map_or(&[], |(_, profiles)| profiles.as_slice())
 }
 
 pub fn transfer_profile_digest(
@@ -687,6 +711,60 @@ mod tests {
             selected.profile(TransferLaneId::Blob),
             Some(TransferProfileId::BlobStreamV1)
         );
+    }
+
+    #[test]
+    fn blob_progress_extension_does_not_replace_blob_stream_profile() {
+        let offer = TransferProfileOfferV1::stream_v9();
+        let raw_profiles = offer
+            .lanes
+            .iter()
+            .find(|(lane, _)| *lane == TransferLaneId::Blob as u16)
+            .expect("Blob lane")
+            .1
+            .as_slice();
+
+        assert_eq!(
+            raw_profiles,
+            &[
+                BLOB_PROGRESS_CONTROL_V1_EXTENSION_ID,
+                TransferProfileId::BlobStreamV1 as u16,
+            ]
+        );
+        let selected = negotiate_transfer_profiles_for_semantic_version(9, &offer, &offer)
+            .expect("v9 selection");
+        assert_eq!(
+            selected.profile(TransferLaneId::Blob),
+            Some(TransferProfileId::BlobStreamV1)
+        );
+    }
+
+    #[test]
+    fn blob_progress_capability_requires_both_raw_offers() {
+        let initiator = TransferProfileOfferV1::stream_v9();
+        let responder = TransferProfileOfferV1::stream_v9();
+        let both = negotiate_transfer_profiles_for_semantic_version(9, &initiator, &responder)
+            .expect("v9 selection");
+        assert!(both.supports_blob_progress_control_v1());
+
+        let mut old_responder = responder;
+        let profiles = &mut old_responder
+            .lanes
+            .iter_mut()
+            .find(|(lane, _)| *lane == TransferLaneId::Blob as u16)
+            .expect("Blob lane")
+            .1;
+        profiles.retain(|profile| *profile != BLOB_PROGRESS_CONTROL_V1_EXTENSION_ID);
+        for (left, right) in [(&initiator, &old_responder), (&old_responder, &initiator)] {
+            let fallback = negotiate_transfer_profiles_for_semantic_version(9, left, right)
+                .expect("v9 fallback selection");
+            assert!(!fallback.supports_blob_progress_control_v1());
+            assert_eq!(
+                fallback.profile(TransferLaneId::Blob),
+                Some(TransferProfileId::BlobStreamV1)
+            );
+            assert_eq!(fallback.encode(), both.encode());
+        }
     }
 
     #[test]

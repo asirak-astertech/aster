@@ -16,6 +16,7 @@ pub mod blob;
 mod blob;
 mod blob_custody;
 mod blob_custody_v2;
+mod blob_progress;
 mod blob_stream;
 pub(crate) mod bridge;
 #[cfg(feature = "reference-session")]
@@ -75,6 +76,13 @@ pub use blob_custody_v2::{
     ApplicationRecordContext, AuthenticatedBlobCustodyContactV2,
     AuthenticatedBlobCustodySendContextV2, BLOB_CUSTODY_CLAIM_V2_BYTES, BlobCustodyClaimV2,
     VerifiedBlobCustodyClaimV2,
+};
+pub use blob_progress::{
+    BLOB_PROGRESS_CONTROL_VERSION_V1, BlobProgressError, BlobProgressRenewalV1,
+    BlobProgressReportAckV1, BlobProgressReportV1, BlobProgressRequestId, BlobProgressRequestV1,
+    BlobProgressStateV1, BlobProgressTrustV1, BlobProgressUnavailableReasonV1,
+    MAX_BLOB_PROGRESS_CONTROL_RECORD_BYTES, VerifiedBlobProgressRenewalV1,
+    VerifiedBlobProgressRequestV1,
 };
 pub use blob_stream::{
     BLOB_STREAM_SEGMENT_BYTES, BLOB_STREAM_SEGMENT_ENCODED_OVERHEAD_BYTES, BlobPublicationStreamId,
