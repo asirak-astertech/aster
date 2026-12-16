@@ -1,5 +1,9 @@
 # Blob transfer progress design
 
+> **PARKED — DO NOT IMPLEMENT OR MERGE.** Read the
+> [parking status](../plans/2026-12-16-issue-210-blob-control-status.md).
+> Continue the Event design unless its proof fails.
+
 ## Outcome
 
 `asterctl blob publish` always reports the local durable save. When the user

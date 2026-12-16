@@ -1,5 +1,9 @@
 # Issue 210 minimal implementation plan
 
+> **PARKED — DO NOT IMPLEMENT OR MERGE.** Read the
+> [parking status](2026-12-16-issue-210-blob-control-status.md). Continue this
+> plan only when the resume rule is met.
+
 ## Goal
 
 Add optional remote Blob save progress to `asterctl blob publish`.
@@ -10,7 +14,6 @@ Use Blob contact control for progress.
 Baseline:
 
 - branch: `issue-210-blob-progress-minimal`
-- revision: `e61094cd87a0e609142ba23cd6a16c4592ecacdc`
 - worktree: `work/aster-issue-210-progress-minimal`
 
 ## Progress view
@@ -36,7 +39,9 @@ Each increment uses this loop:
    that exact commit.
 7. If a fix is needed, make another signed commit and review that exact commit.
 
-Do not push until increment 7 passes.
+Do not open a PR or merge until increment 7 passes. A signed parked backup
+branch can be pushed when the parking status is current and all six reviewers
+approve that exact documentation commit.
 
 All generated text and saved proof must use STE and the OPI guardrail. Do not
 save protected data in test output, review notes, commit text, or PR text.
