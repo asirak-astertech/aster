@@ -3534,17 +3534,19 @@ mod tests {
     use crate::blob::pack::{BlobPackError, BlobPackReader, BlobPackWriter, PinnedBlobPackRoot};
     use crate::{
         BlobDeliveryAck, BlobDepotLimits, BlobOperationKey, BlobOperationOwner,
-        BlobOperationRequest, BlobPublicationIntent, BlobSubscriptionKey,
-        BlobSubscriptionPollSelection, BlobSubscriptionSpec, Store, StoreLimits, StoredBlob,
+        BlobOperationRequest, BlobProgressRequestStatus, BlobProgressStoreLimits,
+        BlobPublicationIntent, BlobSubscriptionKey, BlobSubscriptionPollSelection,
+        BlobSubscriptionSpec, Store, StoreLimits, StoredBlob,
     };
     use aster_mesh::{
-        BLOB_STREAM_SEGMENT_ENCODED_OVERHEAD_BYTES, BlobContentVerification, BlobMetadata,
-        BlobStreamFrontier, BlobStreamOpen, BlobStreamPlainPartition, BlobStreamPublication,
-        BlobStreamSegmentLeaves, BlobStreamSegmentOpener, BlobStreamSegmentSealer,
-        BlobStreamSubtree, CustodySample, EncryptedBlobStreamSegment, EventContentVerification,
-        Priority, ProvisioningAccess, ReferenceEnvelopeSealer, ReferenceProvisioner, Scope, Topic,
-        VerifiedBlobStreamFinalCommitment, VerifiedBlobStreamPublication, VersionVector,
-        prepare_blob,
+        BLOB_STREAM_SEGMENT_ENCODED_OVERHEAD_BYTES, BlobContentVerification, BlobCustodyTransferId,
+        BlobMetadata, BlobProgressRequestId, BlobProgressRequestV1, BlobStreamFrontier,
+        BlobStreamOpen, BlobStreamPlainPartition, BlobStreamPublication,
+        BlobStreamPublicationSource, BlobStreamSegmentLeaves, BlobStreamSegmentOpener,
+        BlobStreamSegmentSealer, BlobStreamSubtree, CustodySample, EncryptedBlobStreamSegment,
+        EventContentVerification, Priority, ProvisioningAccess, ReferenceEnvelopeSealer,
+        ReferenceProvisioner, Scope, Topic, VerifiedBlobStreamFinalCommitment,
+        VerifiedBlobStreamPublication, VersionVector, prepare_blob,
     };
     use std::fs::{self, OpenOptions};
     use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -3861,7 +3863,7 @@ mod tests {
             roots.0,
             roots.1,
             1,
-            Some(CustodySample {
+            verified_open.open().ttl_ms().map(|_| CustodySample {
                 clock_id: [0x31; 16],
                 tick_ms: 20,
             }),
@@ -4121,6 +4123,302 @@ mod tests {
             .reader
             .verify_blob_stream_publication(&authenticated)
             .expect("verify semantic Profile-5 publication")
+    }
+
+    struct ActiveNativeProgress {
+        request_id: BlobProgressRequestId,
+        source: BlobCustodyTransferId,
+        request: BlobProgressRequestV1,
+        verified_source: VerifiedBlobStreamPublicationSource,
+        sample: CustodySample,
+    }
+
+    fn activate_native_blob_progress(
+        fixture: &Fixture,
+        operation: &[u8],
+        request_id: [u8; 32],
+        ttl_ms: Option<u64>,
+    ) -> ActiveNativeProgress {
+        let mut upload_request = request(fixture, operation, 4_096);
+        upload_request.ttl_ms = ttl_ms;
+        let (reservation, initial, open) = reserve_profile5(fixture, &upload_request);
+        let policy = fixture.store.control_policy_snapshot().expect("policy");
+        let completed =
+            complete_profile5_pack(fixture, &policy, &reservation, initial, &open, 0x55);
+        let publication = profile5_publication(fixture, &open, &completed);
+        fixture
+            .store
+            .commit_profile5_publication_once_with_policy(
+                &policy,
+                &reservation,
+                &completed,
+                &publication,
+                publication.publication().final_custody(),
+            )
+            .expect("commit publication");
+        let completion = completed
+            .profile5_completion()
+            .expect("Profile-5 completion");
+        let encoded_source = BlobStreamPublicationSource::new(
+            publication.authenticated_bytes().to_vec(),
+            open.authenticated_bytes().to_vec(),
+            completion.authenticated_commitment().to_vec(),
+        )
+        .and_then(|source| source.encode())
+        .expect("encoded source");
+        let source = fixture
+            .reader
+            .verify_blob_stream_publication_source(&encoded_source)
+            .expect("verified source");
+        let request = BlobProgressRequestV1::for_source(
+            BlobProgressRequestId::from_bytes(request_id).expect("request ID"),
+            &source,
+            5,
+            120,
+        )
+        .expect("progress request");
+        let authenticated = fixture
+            .publisher
+            .seal_blob_progress_request(&source, &request)
+            .expect("signed progress request");
+        let verified = fixture
+            .reader
+            .verify_blob_progress_request(&source, &authenticated)
+            .expect("verified progress request");
+        let parent = [0x6b; 32];
+        let sample = CustodySample {
+            clock_id: [0x31; 16],
+            tick_ms: 30,
+        };
+        fixture
+            .store
+            .reserve_blob_progress_request(
+                &verified,
+                [0x6c; 32],
+                parent,
+                sample,
+                BlobProgressStoreLimits::DEFAULT,
+            )
+            .expect("reserve progress");
+        assert_eq!(
+            fixture
+                .store
+                .activate_blob_progress_request_from_blob_state(
+                    request.request_id(),
+                    parent,
+                    sample,
+                    BlobProgressStoreLimits::DEFAULT,
+                )
+                .expect("activate progress"),
+            BlobProgressRequestStatus::Active
+        );
+        ActiveNativeProgress {
+            request_id: request.request_id(),
+            source: request.source_transfer_id(),
+            request,
+            verified_source: source,
+            sample,
+        }
+    }
+
+    fn verified_progress_renewal(
+        fixture: &Fixture,
+        progress: &ActiveNativeProgress,
+        generation: u64,
+    ) -> aster_mesh::VerifiedBlobProgressRenewalV1 {
+        let renewal = aster_mesh::BlobProgressRenewalV1::new(progress.request.clone(), generation)
+            .expect("renewal");
+        let authenticated = fixture
+            .publisher
+            .seal_blob_progress_renewal(&progress.verified_source, &renewal)
+            .expect("signed renewal");
+        fixture
+            .reader
+            .verify_blob_progress_renewal(&progress.verified_source, &authenticated)
+            .expect("verified renewal")
+    }
+
+    #[test]
+    fn blob_progress_lease_clamps_to_native_publication_lifetime() {
+        // Break caught: progress must not outlive the existing finite Blob publication.
+        let fixture = fixture("progress-finite-lease", 0x69, BlobDepotLimits::DEFAULT);
+        let progress = activate_native_blob_progress(
+            &fixture,
+            b"progress/finite-lease",
+            [0x6a; 32],
+            Some(90_000),
+        );
+        assert_eq!(
+            fixture
+                .store
+                .blob_progress_request(progress.request_id)
+                .expect("read progress")
+                .expect("saved progress")
+                .effective_lease_ms(),
+            89_980
+        );
+    }
+
+    #[test]
+    fn durable_blob_progress_lease_uses_configured_limit() {
+        // Break caught: a durable Blob must not get a made-up finite-life clamp.
+        let fixture = fixture("progress-durable-lease", 0x6f, BlobDepotLimits::DEFAULT);
+        let progress =
+            activate_native_blob_progress(&fixture, b"progress/durable-lease", [0x70; 32], None);
+        assert_eq!(
+            fixture
+                .store
+                .blob_progress_request(progress.request_id)
+                .expect("read progress")
+                .expect("saved progress")
+                .effective_lease_ms(),
+            120_000
+        );
+    }
+
+    #[test]
+    fn finite_blob_progress_renewal_keeps_remaining_lifetime_clamp() {
+        // Break caught: renewal must not extend progress past finite Blob life.
+        let fixture = fixture("progress-finite-renewal", 0x71, BlobDepotLimits::DEFAULT);
+        let progress = activate_native_blob_progress(
+            &fixture,
+            b"progress/finite-renewal",
+            [0x72; 32],
+            Some(90_000),
+        );
+        let verified = verified_progress_renewal(&fixture, &progress, 2);
+        assert!(matches!(
+            fixture
+                .store
+                .renew_blob_progress_request(
+                    &verified,
+                    [0x6b; 32],
+                    CustodySample {
+                        tick_ms: 30_030,
+                        ..progress.sample
+                    },
+                    BlobProgressStoreLimits::DEFAULT,
+                )
+                .expect("renew progress"),
+            crate::BlobProgressRequestDecision::Accepted { generation: 2, .. }
+        ));
+        assert_eq!(
+            fixture
+                .store
+                .blob_progress_request(progress.request_id)
+                .expect("read progress")
+                .expect("saved progress")
+                .effective_lease_ms(),
+            59_980
+        );
+    }
+
+    #[test]
+    fn expired_blob_progress_renewal_ends_progress() {
+        // Break caught: renewal must not reopen progress after finite Blob expiry.
+        let fixture = fixture("progress-expired-renewal", 0x73, BlobDepotLimits::DEFAULT);
+        let progress = activate_native_blob_progress(
+            &fixture,
+            b"progress/expired-renewal",
+            [0x74; 32],
+            Some(90_000),
+        );
+        let verified = verified_progress_renewal(&fixture, &progress, 2);
+        assert_eq!(
+            fixture
+                .store
+                .renew_blob_progress_request(
+                    &verified,
+                    [0x6b; 32],
+                    CustodySample {
+                        tick_ms: 90_030,
+                        ..progress.sample
+                    },
+                    BlobProgressStoreLimits::DEFAULT,
+                )
+                .expect("renew progress"),
+            crate::BlobProgressRequestDecision::TerminalDecline(
+                crate::BlobProgressTerminalDeclineReason::Expired
+            )
+        );
+        assert_eq!(
+            fixture
+                .store
+                .blob_progress_request(progress.request_id)
+                .expect("read progress")
+                .expect("terminal progress")
+                .status(),
+            BlobProgressRequestStatus::Terminal(crate::BlobProgressTerminalDeclineReason::Expired)
+        );
+    }
+
+    #[test]
+    fn blob_retirement_stops_active_progress() {
+        // Break caught: active progress must stop when its existing Blob retires.
+        let fixture = fixture("progress-retired-blob", 0x6d, BlobDepotLimits::DEFAULT);
+        let progress = activate_native_blob_progress(
+            &fixture,
+            b"progress/retired-blob",
+            [0x6e; 32],
+            Some(90_000),
+        );
+        let write = fixture
+            .store
+            .database
+            .begin_write()
+            .expect("retirement writer");
+        let key = progress.source.as_bytes().as_slice();
+        let live = write
+            .open_table(super::super::BLOB_PUBLICATIONS)
+            .expect("publications")
+            .get(key)
+            .expect("publication lookup")
+            .expect("live publication")
+            .value()
+            .to_vec();
+        let marker = write
+            .open_table(super::super::BLOB_ACCEPTANCE_MARKERS)
+            .expect("acceptance markers")
+            .get(key)
+            .expect("acceptance lookup")
+            .expect("acceptance marker")
+            .value();
+        let age = super::super::lifecycle::RetirementAge::new(
+            0,
+            progress.sample,
+            super::super::lifecycle::DEFAULT_BLOB_RETIREMENT_RETENTION_MS,
+        )
+        .expect("retirement age");
+        let retired = super::super::lifecycle::retired_publication_record(
+            &live,
+            marker,
+            super::super::lifecycle::RetirementReason::Invalidated,
+            1,
+            age,
+        )
+        .expect("retired publication");
+        write
+            .open_table(super::super::BLOB_PUBLICATIONS)
+            .expect("publications")
+            .insert(key, retired.as_slice())
+            .expect("store retirement");
+        write.commit().expect("commit retirement");
+
+        assert_eq!(
+            fixture
+                .store
+                .refresh_blob_progress_request(
+                    progress.request_id,
+                    CustodySample {
+                        tick_ms: 40,
+                        ..progress.sample
+                    },
+                    true,
+                    BlobProgressStoreLimits::DEFAULT,
+                )
+                .expect("refresh progress"),
+            BlobProgressRequestStatus::Terminal(crate::BlobProgressTerminalDeclineReason::Retired)
+        );
     }
 
     struct RemoteProfile5Pack {

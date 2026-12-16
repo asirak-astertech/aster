@@ -48,6 +48,7 @@
 #![forbid(unsafe_code)]
 
 mod blob;
+mod blob_progress;
 mod blob_receive_interests;
 mod blob_subscription;
 mod bridge_event;
@@ -59,6 +60,7 @@ mod record_subscription;
 mod state_subscription;
 
 pub use blob::*;
+pub use blob_progress::*;
 pub use blob_receive_interests::*;
 pub use blob_subscription::*;
 pub use bridge_event::*;
@@ -3549,6 +3551,8 @@ impl SecurityProfilePolicyBinding {
 /// Failures from the durable accepted-item authority.
 #[derive(Debug)]
 pub enum StoreError {
+    /// Blob progress control state is invalid or corrupt.
+    BlobProgress(&'static str),
     /// A local Blob receive-interest snapshot is invalid or corrupt.
     BlobReceiveInterests(&'static str),
     /// The storage engine rejected an operation.
@@ -4047,6 +4051,12 @@ impl fmt::Display for StoreError {
         match self {
             Self::Backend(error) => write!(formatter, "redb storage error: {error}"),
             Self::Blob(error) => write!(formatter, "{error}"),
+            Self::BlobProgress(reason) => {
+                write!(
+                    formatter,
+                    "durable Blob progress state is invalid: {reason}"
+                )
+            }
             Self::Bridge(error) => write!(formatter, "{error}"),
             Self::Custody(error) => write!(formatter, "{error}"),
             Self::StorePath(error) => write!(formatter, "store path error: {error}"),
@@ -6597,6 +6607,7 @@ impl Store {
             audit_mutable_transfer_cursors_write(&write, mission_authority)?;
         let event_page_attempt_cursors =
             audit_event_page_attempt_cursors_write(&write, mission_authority)?;
+        let blob_progress_stats = blob_progress::audit_blob_progress_write(&write)?;
         if mission_authority.is_none()
             && (write.open_table(EVENTS)?.len()? != 0
                 || write.open_table(STATES)?.len()? != 0
@@ -6611,7 +6622,8 @@ impl Store {
                 || numbered_operation_stats.outstanding_results != 0
                 || bridge_event_stats.aggregate_items()? != 0
                 || mutable_transfer_cursors.rows != 0
-                || event_page_attempt_cursors.rows != 0)
+                || event_page_attempt_cursors.rows != 0
+                || blob_progress_stats.rows != 0)
         {
             return Err(StoreError::SemanticInvariant(
                 "unbound store contains mission-scoped Event, State, Record, Blob, or control state",
@@ -25185,6 +25197,12 @@ fn inspect_readable(
     let record_subscription_stats = record_subscription::inspect_record_subscription_tables(&read)?;
     let blob_subscription_stats = blob_subscription::inspect_blob_subscription_tables(&read)?;
     let control_stats = inspect_control_tables(&read, mission_authority)?.unwrap_or_default();
+    let blob_progress_stats = blob_progress::audit_blob_progress_read(&read)?;
+    if mission_authority.is_none() && blob_progress_stats.rows != 0 {
+        return Err(StoreError::SemanticInvariant(
+            "unbound store contains mission-scoped Blob progress state",
+        ));
+    }
     let bridge_event_stats =
         bridge_event::inspect_bridge_tables_read_transaction(&read, mission_authority)?;
     let aggregate_items = [
@@ -25253,6 +25271,7 @@ fn parse_id(table: &'static str, bytes: &[u8]) -> Result<ItemId, StoreError> {
 
 #[cfg(test)]
 mod tests {
+    mod blob_progress;
     mod blob_receive_interests;
     mod event_client_ownership;
     mod event_operation_audit;

@@ -2297,6 +2297,57 @@ pub(crate) enum BlobLifetimeEvaluation {
     },
 }
 
+/// Existing Blob lifetime state needed by optional progress control.
+pub(crate) enum BlobProgressPublicationState {
+    Missing,
+    Durable,
+    FiniteLive { remaining_ms: u64 },
+    Unavailable,
+    Retired,
+}
+
+/// Reads existing publication or pending-source lifetime authority.
+pub(crate) fn blob_progress_publication_state_write(
+    write: &redb::WriteTransaction,
+    source: BlobCustodyTransferId,
+    sample: aster_mesh::CustodySample,
+) -> Result<BlobProgressPublicationState, StoreError> {
+    let key = source.as_bytes().as_slice();
+    let publication = write
+        .open_table(BLOB_PUBLICATIONS)?
+        .get(key)?
+        .map(|value| value.value().to_vec());
+    let lifetime = if let Some(publication) = publication {
+        if lifecycle::publication_record_is_retired(&publication).map_err(blob_error)? {
+            return Ok(BlobProgressPublicationState::Retired);
+        }
+        decode_blob_metadata(&publication)?.lifetime
+    } else {
+        let pending = write
+            .open_table(BLOB_PENDING_SOURCES)?
+            .get(key)?
+            .map(|value| decode_pending_blob_source(value.value()))
+            .transpose()?;
+        let Some(pending) = pending else {
+            return Ok(BlobProgressPublicationState::Missing);
+        };
+        pending.metadata.lifetime
+    };
+    let continuity = custody::lower_bound_continuity_write(write)?;
+    Ok(
+        match evaluate_blob_lifetime(lifetime, continuity, Some(sample))? {
+            BlobLifetimeEvaluation::Durable => BlobProgressPublicationState::Durable,
+            BlobLifetimeEvaluation::FiniteLive { remaining_ms, .. } => {
+                BlobProgressPublicationState::FiniteLive { remaining_ms }
+            }
+            BlobLifetimeEvaluation::FiniteIndeterminate { .. }
+            | BlobLifetimeEvaluation::FiniteExpired { .. } => {
+                BlobProgressPublicationState::Unavailable
+            }
+        },
+    )
+}
+
 fn validate_blob_lifetime(lifetime: BlobLifetime) -> Result<(), StoreError> {
     let BlobLifetime::Finite {
         ttl_ms,
