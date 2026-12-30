@@ -118,6 +118,8 @@ compatibility matrix format.
 
 - Fixed unintended database file changes when opening with provisioning for a
   different mission was rejected.
+- Prefer Blobs from other publishers until the first transfer to a peer settles
+  in that direction. This leaves the peer’s own Blobs available for recovery.
 - Fixed Store inspection, Event-operation audits, and compatibility checks to
   read validated file descriptors instead of reopening paths.
 - Fixed redb 4.5 compatibility in Store and publication journals.

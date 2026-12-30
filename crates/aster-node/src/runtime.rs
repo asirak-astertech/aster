@@ -27139,7 +27139,14 @@ fn next_canonical_blob_publication(
             publications.push(retained.clone());
         }
     })?;
-    publications.sort_unstable_by_key(|publication| *publication.source.transfer_id.as_bytes());
+    // Prefer other publishers on the first offer. Keep cursor rotation for recovery.
+    publications.sort_unstable_by_key(|publication| {
+        let source = &publication.source;
+        (
+            cursor.is_none() && source.publisher == peer,
+            *source.transfer_id.as_bytes(),
+        )
+    });
     let start = cursor
         .and_then(|cursor| {
             publications
@@ -41296,6 +41303,61 @@ mod tests {
 
         drop((initiator_store, responder_store));
         fs::remove_dir_all(test_root).expect("ordered production cleanup");
+    }
+
+    #[test]
+    fn profile5_first_offer_prefers_another_publishers_blob_without_blocking_recovery() {
+        let state = root("profile5-reverse-offer");
+        fs::create_dir_all(&state).unwrap();
+        let peers = issue_missions(3);
+        let sender = &peers[0].credentials;
+        let store =
+            Store::open_for_mission(state.join(STORE_FILE), sender.mission_authority_id()).unwrap();
+        let topic = Topic::new("opaque").unwrap();
+        let scope = Scope::new("test/runtime-contact").unwrap();
+        store_blob_receive_fixture(&store, &topic, &scope);
+        let publish = |peer: &IssuedMission, data: &[u8]| {
+            publish_test_profile5_pack(
+                &store,
+                &mut open_test_sealer(&peer.credentials),
+                &topic,
+                &scope,
+                1,
+                data,
+                None,
+            )
+        };
+        let a = publish(&peers[1], b"first");
+        let b = publish(&peers[2], b"second");
+        let policy = store.control_policy_snapshot().unwrap();
+        for (peer, own, other) in [(&peers[1], a, b), (&peers[2], b, a)] {
+            let interest =
+                protected_blob_interest(&store, &open_test_sealer(&peer.credentials), true)
+                    .unwrap();
+            let commitments = authenticated_peer_route_commitments(sender, &peer.credentials);
+            let direction = EventDirection::ToSessionInitiator;
+            let select = || {
+                next_canonical_blob_publication(
+                    &store,
+                    &policy,
+                    &mut open_test_sealer(sender),
+                    peer.credentials.identity(),
+                    &commitments,
+                    &interest,
+                    direction,
+                )
+                .unwrap()
+                .unwrap()
+                .source
+                .publication()
+            };
+            assert_eq!(select(), other);
+            settle_blob_stream_cursor(&store, peer.credentials.identity(), direction, None, other)
+                .unwrap();
+            assert_eq!(select(), own);
+        }
+        drop(store);
+        fs::remove_dir_all(state).unwrap();
     }
 
     #[tokio::test]
