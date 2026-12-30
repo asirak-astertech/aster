@@ -569,6 +569,7 @@ struct ContactOpenFailure {
 }
 
 enum ContactPhase {
+    Finished,
     Accepting(InboundAcceptFuture),
     AdmittingInbound(InboundReadinessFuture),
     Paused(tokio::time::Instant),
@@ -715,7 +716,13 @@ impl ContactPhase {
                 tokio::time::sleep_until(*deadline).await;
                 EpochEvent::InboundAcceptReady
             }
-            Self::Active { work, .. } => EpochEvent::ContactFinished(work.await),
+            Self::Finished => unreachable!("finished contact must transition before polling"),
+            Self::Active { work, .. } => {
+                let outcome = work.await;
+                // Epoch cleanup can join this phase if handling the outcome fails.
+                *self = Self::Finished;
+                EpochEvent::ContactFinished(outcome)
+            }
             Self::Leased(release) => {
                 let responder_exchange_completed = release.wait().await;
                 EpochEvent::ContactFinished(ContactAttemptOutcome::AutomaticCarrierReleased {
@@ -746,7 +753,9 @@ impl ContactPhase {
                     responder_exchange_completed,
                 })
             }
-            Self::Accepting(_) | Self::AdmittingInbound(_) | Self::Paused(_) => None,
+            Self::Finished | Self::Accepting(_) | Self::AdmittingInbound(_) | Self::Paused(_) => {
+                None
+            }
         }
     }
 }
@@ -5357,6 +5366,19 @@ mod tests {
             panic!("cancelled Linux open must fail");
         };
         assert_eq!(error.kind(), DriverErrorKind::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn epoch_cleanup_does_not_join_a_finished_contact_twice() {
+        let mut phase = ContactPhase::Active {
+            cancellation: LifecycleCancellation::new(),
+            work: Box::pin(async {
+                ContactAttemptOutcome::Completed(CarrierContactOperation::StopOwner)
+            }),
+        };
+        assert!(matches!(phase.next().await, EpochEvent::ContactFinished(_)));
+        phase.cancel();
+        assert!(phase.join().await.is_none());
     }
 
     #[tokio::test]
