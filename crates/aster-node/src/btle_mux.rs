@@ -802,6 +802,15 @@ struct RuntimeState {
     event_started: bool,
 }
 
+impl RuntimeState {
+    fn can_queue_event_request(&self, role: LocalRole) -> bool {
+        // Only the responder can receive the first request of a turn.
+        self.ordered_phase[1] == OrderedPhase::Processing
+            || (self.ordered_phase[1] == OrderedPhase::Idle
+                && (role == LocalRole::Responder || self.event_started))
+    }
+}
+
 impl Default for RuntimeState {
     fn default() -> Self {
         Self {
@@ -1195,7 +1204,7 @@ impl SharedMux {
             && header.declared_length >= 1
             && header.declared_length <= self.maximum_frame_bytes;
         let queued_event_request = header.tag == TAG_REQUEST
-            && state.ordered_phase[1] == OrderedPhase::Processing
+            && state.can_queue_event_request(self.local_role)
             && header.declared_length >= 1
             && header.declared_length <= self.maximum_frame_bytes;
         if queued_outer_request
@@ -2069,7 +2078,7 @@ fn handle_ordered_inbound(
             && tag == TAG_REQUEST
             && body.len() <= shared.maximum_frame_bytes as usize;
         let queued_event_request = lane == 1
-            && phase == OrderedPhase::Processing
+            && state.can_queue_event_request(shared.local_role)
             && tag == TAG_REQUEST
             && body.len() <= shared.maximum_frame_bytes as usize;
         if !queued_outer_request
@@ -3930,6 +3939,40 @@ mod tests {
         );
         finished.0.unwrap();
         finished.1.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_event_lane_accepts_responder_start_and_initiator_reply_request() {
+        let (initiator, responder) = mux_pair(4096).await;
+        let _outgoing = initiator.open_event_contact().unwrap();
+        let _incoming = responder.open_event_contact().unwrap();
+        let header = || FramedRecordHeader {
+            tag: TAG_REQUEST,
+            declared_length: 2,
+        };
+        // The outer lane must not admit the header on behalf of the Event lane.
+        for mux in [&initiator, &responder] {
+            mux.shared.state.lock().unwrap().ordered_phase[0] = OrderedPhase::AwaitingFinish;
+        }
+        let shared = &initiator.shared;
+        assert!(shared.validate_ordered_header(header()).is_err());
+        assert!(handle_ordered_inbound(shared, TAG_REQUEST, vec![1, 42]).is_err());
+
+        shared.scheduling_class(1).unwrap();
+        shared
+            .begin_ordered_wait(1, OrderedPhase::AwaitingResponse { maximum: 1 })
+            .unwrap();
+        handle_ordered_inbound(shared, TAG_RESPONSE_COMPLETE, vec![1, 7]).unwrap();
+        shared.receive_ordered(1).await.unwrap();
+        shared.complete_ordered_write(1).unwrap();
+
+        for mux in [&responder, &initiator] {
+            let shared = &mux.shared;
+            shared.validate_ordered_header(header()).unwrap();
+            handle_ordered_inbound(shared, TAG_REQUEST, vec![1, 42]).unwrap();
+            assert!(shared.begin_ordered_request_receive(1, 1).unwrap());
+            assert_eq!(shared.receive_ordered(1).await.unwrap().payload, [42]);
+        }
     }
 
     #[tokio::test]
