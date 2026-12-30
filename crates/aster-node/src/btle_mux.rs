@@ -1182,10 +1182,12 @@ impl SharedMux {
             )
             && header.declared_length >= 1
             && header.declared_length <= self.maximum_frame_bytes;
-        let queued_outer_finish = header.tag == TAG_FINISH
-            && (state.ordered_phase[0] == OrderedPhase::Processing
-                || (state.ordered_phase[0] == OrderedPhase::Idle
-                    && state.ordered_phase[1] == OrderedPhase::Processing))
+        let queued_finish = header.tag == TAG_FINISH
+            && self.local_role == LocalRole::Responder
+            && state
+                .ordered_phase
+                .iter()
+                .any(|phase| matches!(phase, OrderedPhase::Idle | OrderedPhase::Processing))
             && header.declared_length == 1;
         let starts_event_turn = header.tag == TAG_REQUEST
             && self.local_role == LocalRole::Responder
@@ -1197,7 +1199,7 @@ impl SharedMux {
             && header.declared_length >= 1
             && header.declared_length <= self.maximum_frame_bytes;
         if queued_outer_request
-            || queued_outer_finish
+            || queued_finish
             || starts_event_turn
             || queued_event_request
             || state
@@ -2057,10 +2059,8 @@ fn handle_ordered_inbound(
             && matches!(phase, OrderedPhase::Idle | OrderedPhase::Processing)
             && tag == TAG_REQUEST
             && body.len() <= shared.maximum_frame_bytes as usize;
-        let queued_outer_finish = lane == 0
-            && (phase == OrderedPhase::Processing
-                || (phase == OrderedPhase::Idle
-                    && state.ordered_phase[1] == OrderedPhase::Processing))
+        let queued_finish = shared.local_role == LocalRole::Responder
+            && matches!(phase, OrderedPhase::Idle | OrderedPhase::Processing)
             && tag == TAG_FINISH
             && payload.is_empty();
         let starts_event_turn = lane == 1
@@ -2073,7 +2073,7 @@ fn handle_ordered_inbound(
             && tag == TAG_REQUEST
             && body.len() <= shared.maximum_frame_bytes as usize;
         if !queued_outer_request
-            && !queued_outer_finish
+            && !queued_finish
             && !starts_event_turn
             && !queued_event_request
             && !phase.permits_header(
@@ -2086,7 +2086,7 @@ fn handle_ordered_inbound(
                 "BTLE ordered record differs from its lane operation",
             ));
         }
-        state.ordered_phase[lane_index] = if queued_outer_finish {
+        state.ordered_phase[lane_index] = if queued_finish {
             OrderedPhase::ProcessingAndQueuedFinish
         } else if (queued_outer_request || queued_event_request)
             && phase == OrderedPhase::Processing
@@ -4110,6 +4110,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_finish_can_follow_the_last_response_before_processing_completes() {
+        let (_initiator, responder) = mux_pair(4096).await;
+        let _event = responder.open_event_contact().unwrap();
+        let shared = &responder.shared;
+        shared
+            .begin_ordered_wait(1, OrderedPhase::AwaitingResponse { maximum: 16 })
+            .unwrap();
+        handle_ordered_inbound(shared, TAG_RESPONSE_COMPLETE, vec![1, 42]).unwrap();
+        // The header has no lane ID. Only the Event lane can accept this finish.
+        shared
+            .begin_ordered_wait(0, OrderedPhase::AwaitingRequest { maximum: 16 })
+            .unwrap();
+        shared
+            .validate_ordered_header(FramedRecordHeader {
+                tag: TAG_FINISH,
+                declared_length: 1,
+            })
+            .unwrap();
+        handle_ordered_inbound(shared, TAG_FINISH, vec![1]).unwrap();
+        assert!(handle_ordered_inbound(shared, TAG_FINISH, vec![1]).is_err());
+        assert_eq!(shared.receive_ordered(1).await.unwrap().payload, [42]);
+        shared.complete_ordered_write(1).unwrap();
+        shared
+            .begin_ordered_wait(1, OrderedPhase::AwaitingFinish)
+            .unwrap();
+        assert_eq!(shared.receive_ordered(1).await.unwrap().tag, TAG_FINISH);
+        shared.finish_ordered_lane(1).unwrap();
+        assert!(handle_ordered_inbound(shared, TAG_FINISH, vec![1]).is_err());
+    }
+
+    #[tokio::test]
     async fn outer_lane_queues_finish_received_while_response_completes() {
         let (initiator_mux, responder_mux, writes) =
             mux_pair_with_write_gate(4096, LocalRole::Responder).await;
@@ -4223,6 +4254,27 @@ mod tests {
             tokio::spawn(async move { responder_outer.finish_as_responder().await });
         finish_outer_initiator.await.unwrap().unwrap();
         finish_outer_responder.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn outer_lane_queues_finish_before_responder_waits() {
+        let (initiator, responder) = mux_pair(4096).await;
+        let client = initiator.outer_contact();
+        let server = responder.outer_contact();
+        let (sent, received) = tokio::join!(client.finish_as_initiator(), async {
+            timeout(Duration::from_secs(1), async {
+                while responder.shared.state.lock().unwrap().ordered_phase[0]
+                    != OrderedPhase::ProcessingAndQueuedFinish
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("queue the finish until the responder waits");
+            server.finish_as_responder().await
+        });
+        sent.unwrap();
+        received.unwrap();
     }
 
     #[tokio::test]

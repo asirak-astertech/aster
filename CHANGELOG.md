@@ -116,6 +116,8 @@ compatibility matrix format.
 
 ### Fixed
 
+- Fixed a Bluetooth transfer failure when the peer finished an Event exchange
+  before the receiver finished processing the last response.
 - Fixed unintended database file changes when opening with provisioning for a
   different mission was rejected.
 - Fixed Store inspection, Event-operation audits, and compatibility checks to
