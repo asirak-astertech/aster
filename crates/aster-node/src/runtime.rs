@@ -130,13 +130,14 @@ use crate::mission::{initiate_discovered_over_iroh_metered, respond_discovered_o
 use crate::{
     NodeIdentity,
     application::{
-        AuthenticatedPeerStatus, BlobReceivePolicyCommand, BlobTransferAttemptEndReason,
-        ContactSyncStatus, EventOperationCapacity, EventPublicationGroupDiagnostic,
-        EventPublishOptions, EventSyncStatus, NumberedEventPublishRequest, PeerAuthorization,
-        SelectedApplicationCommand, SelectedBlobCommand, SelectedBlobHandle, SelectedBlobNode,
-        SelectedEventCommand, SelectedEventHandle, SelectedEventNode, SelectedEventStatus,
-        SelectedRecordCommand, SelectedRecordHandle, SelectedRecordNode, SelectedStateCommand,
-        SelectedStateHandle, SelectedStateNode, runtime_application_error,
+        AuthenticatedPeerStatus, BlobReceivePolicyCommand, BlobStreamPublicationId,
+        BlobTransferAttemptEndReason, ContactSyncStatus, EventOperationCapacity,
+        EventPublicationGroupDiagnostic, EventPublishOptions, EventSyncStatus,
+        NumberedEventPublishRequest, PeerAuthorization, SelectedApplicationCommand,
+        SelectedBlobCommand, SelectedBlobHandle, SelectedBlobNode, SelectedEventCommand,
+        SelectedEventHandle, SelectedEventNode, SelectedEventStatus, SelectedRecordCommand,
+        SelectedRecordHandle, SelectedRecordNode, SelectedStateCommand, SelectedStateHandle,
+        SelectedStateNode, runtime_application_error,
     },
     bridge_runtime::{
         SelectedEventBridgeApplyDisposition, SelectedEventBridgeConfig,
@@ -3064,6 +3065,8 @@ pub struct BlobStreamStageReceipt {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BlobStreamContactReceipt {
+    /// Publication that the authenticated peer promoted or already had.
+    pub confirmed_publication: Option<BlobStreamPublicationId>,
     pub sent_bytes: u64,
     pub received_bytes: u64,
     pub resumed_bytes: u64,
@@ -27363,7 +27366,9 @@ fn complete_profile5_blob_send(
         prepared.expected_cursor,
         prepared.source.publication(),
     )?;
-    guard.check(store)
+    guard.check(store)?;
+    receipt.blob_stream.confirmed_publication = Some(prepared.source.publication_id());
+    Ok(())
 }
 
 struct AcceptedProfile5BlobReceive {
@@ -41349,6 +41354,22 @@ mod tests {
         .await
         .expect("BTLE Blob contact deadline");
 
+        let stored = source_store.get_blob(publication).unwrap().unwrap();
+        let verified = source_verifier
+            .verify_blob_stream_publication_source(&stored.sealed)
+            .unwrap();
+        let id = BlobStreamPublicationId::from_core(
+            verified.publication().publication().open().stream_id(),
+        );
+        assert_eq!(
+            source_receipt.receipt.blob_stream.confirmed_publication,
+            Some(id)
+        );
+        assert_eq!(
+            receiver_receipt.receipt.blob_stream.confirmed_publication,
+            Some(id)
+        );
+        assert_eq!(receiver_receipt.receipt.blob_stream.sent_bytes, 0);
         assert!(source_receipt.receipt.blob_stream.sent_bytes > 0);
         assert!(receiver_receipt.receipt.blob_stream.received_bytes > 0);
         assert!(

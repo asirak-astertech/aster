@@ -248,6 +248,12 @@ impl CanonicalBlobSendSource {
         })
     }
 
+    pub(super) fn publication_id(&self) -> crate::application::BlobStreamPublicationId {
+        crate::application::BlobStreamPublicationId::from_core(
+            self.publication.publication().open().stream_id(),
+        )
+    }
+
     pub(crate) const fn publication(&self) -> BlobTransferId {
         self.stored.transfer_id
     }

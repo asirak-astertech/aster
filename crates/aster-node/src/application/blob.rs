@@ -207,7 +207,7 @@ impl BlobStreamPublicationId {
         &self.0
     }
 
-    fn from_core(id: BlobPublicationStreamId) -> Self {
+    pub(crate) fn from_core(id: BlobPublicationStreamId) -> Self {
         Self(*id.as_bytes())
     }
 
