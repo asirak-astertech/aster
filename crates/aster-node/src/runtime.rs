@@ -1915,10 +1915,10 @@ impl Default for SelectedForwardingConfig {
 
 /// Process-local reader for one OS monotonic-clock continuity domain.
 ///
-/// Linux derives the domain from a validated kernel boot UUID plus mission
-/// identity, so a stopped handle and a later runtime in the same boot share a
-/// checkpoint domain. Linux uses the suspend-inclusive boot clock. A missing or
-/// malformed boot UUID falls back to process-local continuity and disables
+/// Linux and Android use the kernel boot UUID and mission identity to preserve
+/// the checkpoint domain across restarts in the same boot. The boot clock
+/// includes time spent in suspend. If the kernel boot UUID is missing or
+/// invalid, the node uses process-local continuity and disables
 /// finite custody. This crate cannot safely call macOS `mach_continuous_time`
 /// under its no-unsafe policy, so finite custody is explicitly disabled there;
 /// `CLOCK_MONOTONIC` remains usable only for durable v3 scheduling. Other Unix
@@ -1947,7 +1947,7 @@ impl NodeCustodyClock {
     /// Whether this reader may exercise finite custody semantics.
     ///
     /// Deterministic injected readers are test-only continuity authorities;
-    /// production readers require both the proven Linux clock source and a
+    /// production readers require both a suspend-inclusive clock and a
     /// validated kernel boot identity.
     pub(crate) fn supports_finite_ttl(&self) -> bool {
         self.finite_ttl_supported
@@ -1964,12 +1964,12 @@ impl NodeCustodyClock {
     }
 
     pub(crate) fn open(identity: NodeId) -> Result<Self, NodeError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let boot_id = fs::read("/proc/sys/kernel/random/boot_id").ok();
             Self::open_from_linux_boot_id(identity, boot_id.as_deref())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             let domain = Vec::new();
             #[cfg(target_os = "macos")]
@@ -1990,7 +1990,7 @@ impl NodeCustodyClock {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub(crate) fn open_from_linux_boot_id(
         identity: NodeId,
         boot_id: Option<&[u8]>,
@@ -2105,12 +2105,12 @@ impl NodeCustodyClock {
                 tick_ms,
             });
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let tick_ms = {
             let time = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
             checked_custody_tick_ms(time.tv_sec, time.tv_nsec)?
         };
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         let tick_ms = {
             let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
             checked_custody_tick_ms(time.tv_sec, time.tv_nsec)?
@@ -2126,7 +2126,7 @@ impl NodeCustodyClock {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_linux_boot_id(input: &[u8]) -> Option<[u8; 16]> {
     let canonical = match input {
         value if value.len() == 36 => value,
@@ -35830,6 +35830,22 @@ mod tests {
         let later = first.sample().expect("second monotonic sample");
         assert_eq!(earlier.clock_id, later.clock_id);
         assert!(later.tick_ms >= earlier.tick_ms);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn custody_clock_reopens_in_the_same_boot_domain_when_available() {
+        let identity = [0x82; 32];
+        let boot_id = fs::read("/proc/sys/kernel/random/boot_id").ok();
+        let clock = NodeCustodyClock::open(identity).unwrap();
+        let available = boot_id.as_deref().and_then(parse_linux_boot_id).is_some();
+        assert_eq!(clock.supports_finite_ttl(), available);
+        if available {
+            let first = clock.sample().unwrap();
+            let reopened = NodeCustodyClock::open(identity).unwrap().sample().unwrap();
+            assert_eq!(first.clock_id, reopened.clock_id);
+            assert!(reopened.tick_ms >= first.tick_ms);
+        }
     }
 
     #[test]
