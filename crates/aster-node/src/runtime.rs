@@ -41400,9 +41400,12 @@ mod tests {
             &plaintext,
             None,
         );
+        let cache = test_event_route_cache(&source_store, &source.credentials);
+        cache.inner.write().unwrap().preferred_blob =
+            Some((receiver.credentials.identity(), publication));
         let (source_receipt, receiver_receipt) = timeout(
             Duration::from_secs(30),
-            ordered_test_event_contact_pair(
+            ordered_test_event_contact_pair_with_durable_work(
                 Arc::clone(&source_store),
                 source.credentials.clone(),
                 source.identity,
@@ -41410,11 +41413,18 @@ mod tests {
                 receiver.credentials.clone(),
                 receiver.identity,
                 0xb4,
+                EventEmissionPolicy::Normal,
+                0,
+                None,
+                None,
+                Some(cache.clone()),
+                None,
             ),
         )
         .await
         .expect("BTLE Blob contact deadline");
 
+        assert_eq!(cache.inner.read().unwrap().preferred_blob, None);
         let stored = source_store.get_blob(publication).unwrap().unwrap();
         let verified = source_verifier
             .verify_blob_stream_publication_source(&stored.sealed)
