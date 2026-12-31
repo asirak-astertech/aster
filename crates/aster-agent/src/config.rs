@@ -11,6 +11,7 @@ use std::{
 
 use aster_iroh::{PinnedRelay, RelayUrl};
 use aster_mesh::{NodeId, ProvisioningLoadId};
+use aster_node::application::blob_progress::BlobProgressConfig;
 use aster_node::{
     BlobDepotLimits, EventEmissionPolicy, MissionExpectedPeer, MutableSourceInterests,
     NodeConfigOptions, SelectedForwardingConfig, StoreLimits,
@@ -21,13 +22,7 @@ use aster_redb_store::{
 };
 use serde::Deserialize;
 
-use crate::{
-    MAX_AGENT_MESSAGE_BYTES,
-    blob_progress::{
-        DEFAULT_INTERVAL_MS, DEFAULT_MAXIMUM_ACTIVE_REQUESTS, DEFAULT_MAXIMUM_LEASE_MS,
-        MAX_INTERVAL_MS, MAX_LEASE_MS, MAXIMUM_ACTIVE_REQUESTS, MIN_INTERVAL_MS, MIN_LEASE_MS,
-    },
-};
+use crate::MAX_AGENT_MESSAGE_BYTES;
 
 const SYSTEMD_SCHEMA_VERSION: u32 = 1;
 const COMPOSE_SCHEMA_VERSION: u32 = 2;
@@ -280,43 +275,6 @@ impl ValidatedRuntimeConfig {
                 .any(|peer| peer.mission == policy.peer())
                 .then_some(policy.peer())
         })
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BlobProgressConfig {
-    default_request_interval_ms: u32,
-    minimum_report_interval_ms: u32,
-    maximum_lease_ms: u64,
-    maximum_active_requests: usize,
-}
-
-impl Default for BlobProgressConfig {
-    fn default() -> Self {
-        Self {
-            default_request_interval_ms: DEFAULT_INTERVAL_MS,
-            minimum_report_interval_ms: DEFAULT_INTERVAL_MS,
-            maximum_lease_ms: DEFAULT_MAXIMUM_LEASE_MS,
-            maximum_active_requests: DEFAULT_MAXIMUM_ACTIVE_REQUESTS,
-        }
-    }
-}
-
-impl BlobProgressConfig {
-    pub(crate) const fn default_request_interval_ms(&self) -> u32 {
-        self.default_request_interval_ms
-    }
-
-    pub(crate) const fn minimum_report_interval_ms(&self) -> u32 {
-        self.minimum_report_interval_ms
-    }
-
-    pub(crate) const fn maximum_lease_ms(&self) -> u64 {
-        self.maximum_lease_ms
-    }
-
-    pub(crate) const fn maximum_active_requests(&self) -> usize {
-        self.maximum_active_requests
     }
 }
 
@@ -732,29 +690,17 @@ fn validate_runtime<C>(raw: RawAgentConfig<C>) -> Result<ValidatedRuntimeConfig,
 }
 
 fn validate_blob_progress(raw: RawBlobProgressConfig) -> Result<BlobProgressConfig, ConfigError> {
-    let default_request_interval_ms = raw
-        .default_request_interval_ms
-        .unwrap_or(DEFAULT_INTERVAL_MS);
-    let minimum_report_interval_ms = raw
-        .minimum_report_interval_ms
-        .unwrap_or(DEFAULT_INTERVAL_MS);
-    let maximum_lease_ms = raw.maximum_lease_ms.unwrap_or(DEFAULT_MAXIMUM_LEASE_MS);
-    let maximum_active_requests = raw
-        .maximum_active_requests
-        .unwrap_or(DEFAULT_MAXIMUM_ACTIVE_REQUESTS);
-    if !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&default_request_interval_ms)
-        || !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&minimum_report_interval_ms)
-        || !(MIN_LEASE_MS..=MAX_LEASE_MS).contains(&maximum_lease_ms)
-        || !(1..=MAXIMUM_ACTIVE_REQUESTS).contains(&maximum_active_requests)
-    {
-        return Err(ConfigError::new(ConfigReason::LimitOutOfRange));
-    }
-    Ok(BlobProgressConfig {
-        default_request_interval_ms,
-        minimum_report_interval_ms,
-        maximum_lease_ms,
-        maximum_active_requests,
-    })
+    let defaults = BlobProgressConfig::default();
+    BlobProgressConfig::new(
+        raw.default_request_interval_ms
+            .unwrap_or(defaults.default_request_interval_ms()),
+        raw.minimum_report_interval_ms
+            .unwrap_or(defaults.minimum_report_interval_ms()),
+        raw.maximum_lease_ms.unwrap_or(defaults.maximum_lease_ms()),
+        raw.maximum_active_requests
+            .unwrap_or(defaults.maximum_active_requests()),
+    )
+    .ok_or_else(|| ConfigError::new(ConfigReason::LimitOutOfRange))
 }
 
 fn validate_btle_policy(
@@ -1091,9 +1037,7 @@ mod tests {
         MAX_CONTROL_ITEMS,
     };
 
-    use super::{
-        ConfigReason, MAX_CONFIGURED_PEERS, MAXIMUM_ACTIVE_REQUESTS, load_and_validate_config,
-    };
+    use super::{ConfigReason, MAX_CONFIGURED_PEERS, load_and_validate_config};
     use crate::MAX_AGENT_MESSAGE_BYTES;
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -1201,7 +1145,7 @@ mod tests {
             ("maximum_lease_ms", 99),
             ("maximum_lease_ms", 86_400_001),
             ("maximum_active_requests", 0),
-            ("maximum_active_requests", MAXIMUM_ACTIVE_REQUESTS + 1),
+            ("maximum_active_requests", 129),
         ] {
             let mut config: serde_json::Value =
                 serde_json::from_str(&config_with_storage(4_161, 17_891_328)).unwrap();

@@ -10,8 +10,8 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
-#[cfg_attr(not(any(test, feature = "server")), allow(dead_code))]
-mod blob_progress;
+#[cfg(any(test, feature = "server"))]
+use aster_node::application::blob_progress;
 #[cfg(any(test, feature = "server"))]
 mod blob_service;
 pub mod config;
@@ -118,7 +118,7 @@ impl BoundAgent {
             let progress = blob_progress::spawn_progress(
                 events.clone(),
                 blobs.clone(),
-                config::BlobProgressConfig::default(),
+                blob_progress::BlobProgressConfig::default(),
             );
             let service = event_service::application_service_with_blobs_and_progress(
                 events,

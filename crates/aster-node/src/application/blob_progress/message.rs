@@ -1,4 +1,4 @@
-use aster_node::application::{
+use crate::application::{
     BlobNetworkProgressInspection, BlobPublicationPhase, BlobStreamPublicationId,
     BlobTransferAttemptEndReason, EventId, Topic,
 };
@@ -20,7 +20,7 @@ pub(crate) const DEFAULT_MAXIMUM_LEASE_MS: u64 = 86_400_000;
 pub(crate) const MAX_LEASE_MS: u64 = 86_400_000;
 pub(crate) const DEFAULT_MAXIMUM_ACTIVE_REQUESTS: usize = 128;
 pub(crate) const MAXIMUM_ACTIVE_REQUESTS: usize = DEFAULT_MAXIMUM_ACTIVE_REQUESTS;
-pub(crate) const PROGRESS_TOPIC: &str = "aster.blob-progress.v1";
+pub const PROGRESS_TOPIC: &str = "aster.blob-progress.v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ProgressMessage {
@@ -43,14 +43,14 @@ pub(crate) struct ProgressReport {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProgressState {
+pub enum ProgressState {
     Active,
     Complete,
     AttemptEnded,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProgressReason {
+pub enum ProgressReason {
     Framing,
     Authentication,
     Transport,

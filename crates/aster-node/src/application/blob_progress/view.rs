@@ -3,11 +3,11 @@ use tokio::time::Instant;
 use super::{ProgressReport, ProgressState, message::validate_report};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReporterView {
-    pub(crate) identity: [u8; 32],
-    pub(crate) percent: u8,
-    pub(crate) state: ProgressState,
-    pub(crate) reason: Option<super::ProgressReason>,
+pub struct ReporterView {
+    pub identity: [u8; 32],
+    pub percent: u8,
+    pub state: ProgressState,
+    pub reason: Option<super::ProgressReason>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,14 +26,14 @@ pub(crate) struct ReporterCollection {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReporterSummary {
-    pub(crate) reporters: Vec<ReporterView>,
-    pub(crate) saturated: bool,
-    pub(crate) has_more: bool,
+pub struct ReporterSummary {
+    pub reporters: Vec<ReporterView>,
+    pub saturated: bool,
+    pub has_more: bool,
 }
 
 impl ReporterCollection {
-    pub(crate) const fn new(capacity: usize) -> Self {
+    pub(super) const fn new(capacity: usize) -> Self {
         Self {
             capacity,
             entries: Vec::new(),
@@ -41,7 +41,7 @@ impl ReporterCollection {
         }
     }
 
-    pub(crate) fn apply(
+    pub(super) fn apply(
         &mut self,
         identity: [u8; 32],
         sequence: u64,
@@ -85,12 +85,12 @@ impl ReporterCollection {
     }
 
     #[cfg(test)]
-    pub(crate) fn view(&mut self, now: Instant) -> Vec<ReporterView> {
+    pub(super) fn view(&mut self, now: Instant) -> Vec<ReporterView> {
         self.summary(now).reporters
     }
 
     #[cfg(test)]
-    pub(crate) fn is_saturated(&mut self, now: Instant) -> bool {
+    pub(super) fn is_saturated(&mut self, now: Instant) -> bool {
         self.remove_expired(now);
         self.saturated_until.is_some()
     }

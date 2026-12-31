@@ -73,6 +73,7 @@ mod blob;
 pub(crate) use blob::{
     BlobLiveWaitObservation, BlobPublishFinalization, tests::promotion_failure_fixture,
 };
+pub mod blob_progress;
 pub mod blob_stream;
 #[cfg(test)]
 #[path = "application/operation_capacity_test.rs"]
