@@ -3872,6 +3872,7 @@ impl PendingNode {
         #[cfg(not(test))]
         let _bound_sockets = ready.bound_sockets;
         Ok(RunningNode {
+            route_cache: ready.route_cache,
             #[cfg(test)]
             bound_sockets: ready.bound_sockets,
             #[cfg(test)]
@@ -3986,6 +3987,7 @@ impl AuthorizedEventAdapterPort {
 
 /// Owned lifecycle for one running selected-stack node actor.
 pub struct RunningNode {
+    route_cache: Weak<AuthenticatedEventRouteCache>,
     #[cfg(test)]
     bound_sockets: Vec<SocketAddr>,
     #[cfg(test)]
@@ -5406,6 +5408,41 @@ impl NearbyDiscoveryControl {
 }
 
 impl RunningNode {
+    /// Prefer one local publication for the next eligible offer to this peer.
+    /// Replaces the node's previous preference. It survives failed contacts and
+    /// expires on successful settlement or shutdown. Pass None to cancel it.
+    pub fn prefer_blob_publication(
+        &self,
+        preference: Option<(NodeId, BlobStreamPublicationId)>,
+    ) -> Result<(), NodeError> {
+        let cache = self
+            .route_cache
+            .upgrade()
+            .ok_or_else(|| NodeError::Protocol("node stopped".into()))?;
+        let mut inner = cache.inner.write().map_err(|_| {
+            NodeError::Protocol("authenticated Event route cache lock is poisoned".into())
+        })?;
+        inner.preferred_blob = match preference {
+            Some((peer, id)) => {
+                let transfer = inner
+                    .profile5_blob_claims
+                    .iter()
+                    .find_map(|(transfer, claim)| {
+                        let open = claim.authority.publication().publication().open();
+                        (claim.projection.publisher == inner.verifier_identity
+                            && open.stream_id().as_bytes() == id.as_bytes())
+                        .then_some(*transfer)
+                    })
+                    .ok_or_else(|| {
+                        NodeError::Protocol("local Blob publication is unavailable".into())
+                    })?;
+                Some((peer, transfer))
+            }
+            None => None,
+        };
+        Ok(())
+    }
+
     #[cfg(test)]
     fn contact_activity_snapshot(&self) -> ContactActivitySnapshot {
         self.contact_activity.snapshot()
@@ -9930,6 +9967,7 @@ struct AuthenticatedEventRouteCacheInner {
     mutable_claims: BTreeMap<MutableTransferId, AuthenticatedMutableRouteClaim>,
     blob_claims: BTreeMap<BlobTransferId, AuthenticatedBlobRouteClaim>,
     profile5_blob_claims: BTreeMap<BlobTransferId, AuthenticatedProfile5BlobRouteClaim>,
+    preferred_blob: Option<(NodeId, BlobTransferId)>,
     blob_attempt_ends: BTreeMap<[u8; 32], AuthenticatedBlobAttemptEnd>,
 }
 
@@ -9968,6 +10006,7 @@ impl AuthenticatedEventRouteCache {
                 mutable_claims: BTreeMap::new(),
                 blob_claims: BTreeMap::new(),
                 profile5_blob_claims: BTreeMap::new(),
+                preferred_blob: None,
                 blob_attempt_ends: BTreeMap::new(),
             }),
             capacity: MAX_CARDINALITY_LIMIT,
@@ -17106,6 +17145,7 @@ struct NodeActorChannels {
 }
 
 struct NodeReady {
+    route_cache: Weak<AuthenticatedEventRouteCache>,
     bound_sockets: Vec<SocketAddr>,
     state_root: PinnedNodeStateRoot,
     #[cfg(feature = "nearby-discovery")]
@@ -18091,6 +18131,7 @@ async fn run_node_actor_inner(
     // still follows the single task/endpoint cleanup path below.
     let owner_ready = ready
         .send(NodeReady {
+            route_cache: Arc::downgrade(&event_route_cache),
             bound_sockets,
             state_root: state_root.clone(),
             #[cfg(feature = "nearby-discovery")]
@@ -27151,6 +27192,19 @@ fn next_canonical_blob_publication(
         })
         .unwrap_or(0);
     publications.rotate_left(start);
+    let preferred = CONTACT_EVENT_ROUTE_CACHE
+        .try_with(|cache| cache.inner.read().ok()?.preferred_blob)
+        .ok()
+        .flatten();
+    if let Some((target, transfer)) = preferred
+        && target == peer
+        && let Some(index) = publications
+            .iter()
+            .position(|p| p.source.transfer_id == transfer)
+    {
+        // Move only the preferred candidate. All eligibility checks still apply.
+        publications[..=index].rotate_right(1);
+    }
     for retained in publications {
         let Some(selector) = peer_interest
             .selector(&retained.source.topic, &retained.source.scope)
@@ -27368,6 +27422,13 @@ fn complete_profile5_blob_send(
     )?;
     guard.check(store)?;
     receipt.blob_stream.confirmed_publication = Some(prepared.source.publication_id());
+    _ = CONTACT_EVENT_ROUTE_CACHE.try_with(|cache| {
+        if let Ok(mut inner) = cache.inner.write()
+            && inner.preferred_blob == Some((prepared.peer, prepared.source.publication()))
+        {
+            inner.preferred_blob = None;
+        }
+    });
     Ok(())
 }
 
