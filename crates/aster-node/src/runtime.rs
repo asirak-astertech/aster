@@ -5408,9 +5408,9 @@ impl NearbyDiscoveryControl {
 }
 
 impl RunningNode {
-    /// Prefer one local publication for the next eligible offer to this peer.
-    /// Replaces the node's previous preference. It survives failed contacts and
-    /// expires on successful settlement or shutdown. Pass None to cancel it.
+    /// Prefer one local publication for the next eligible Profile 5 offer to this
+    /// peer over BTLE or IP. Replaces the node's previous preference. It remains
+    /// until a successful contact confirms it, the node stops, or you pass None.
     pub fn prefer_blob_publication(
         &self,
         preference: Option<(NodeId, BlobStreamPublicationId)>,
@@ -5436,7 +5436,7 @@ impl RunningNode {
                     .ok_or_else(|| {
                         NodeError::Protocol("local Blob publication is unavailable".into())
                     })?;
-                Some((peer, transfer))
+                Some((peer, id, transfer))
             }
             None => None,
         };
@@ -9967,7 +9967,7 @@ struct AuthenticatedEventRouteCacheInner {
     mutable_claims: BTreeMap<MutableTransferId, AuthenticatedMutableRouteClaim>,
     blob_claims: BTreeMap<BlobTransferId, AuthenticatedBlobRouteClaim>,
     profile5_blob_claims: BTreeMap<BlobTransferId, AuthenticatedProfile5BlobRouteClaim>,
-    preferred_blob: Option<(NodeId, BlobTransferId)>,
+    preferred_blob: Option<(NodeId, BlobStreamPublicationId, BlobTransferId)>,
     blob_attempt_ends: BTreeMap<[u8; 32], AuthenticatedBlobAttemptEnd>,
 }
 
@@ -9994,6 +9994,15 @@ pub(crate) struct AuthenticatedEventRouteCache {
 }
 
 impl AuthenticatedEventRouteCache {
+    fn confirm_preferred_blob(&self, confirmation: Option<(NodeId, BlobStreamPublicationId)>) {
+        if let Some((peer, id)) = confirmation
+            && let Ok(mut inner) = self.inner.write()
+            && matches!(inner.preferred_blob, Some((target, preferred, _)) if (target, preferred) == (peer, id))
+        {
+            inner.preferred_blob = None;
+        }
+    }
+
     fn empty(verifier: &ReferenceEnvelopeSealer) -> Self {
         Self {
             blob_receive_policy: blob_receive_policy::BlobReceivePolicy::default(),
@@ -18982,7 +18991,10 @@ async fn run_node_actor_inner(
                             format_transfer_profile_digest(peer_receipt.transfer_profile_digest),
                             contact_status(&peer_receipt),
                         );
-                        let _ = response.send(Ok(peer_receipt));
+                        let confirmation = peer_receipt.mission_peer.zip(peer_receipt.blob_stream.confirmed_publication);
+                        if response.send(Ok(peer_receipt)).is_ok() {
+                            event_route_cache.confirm_preferred_blob(confirmation);
+                        }
                     }
                     Some(Ok((_role, response, Err(mut failure)))) => {
                         receipt.contact_errors = receipt.contact_errors.saturating_add(1);
@@ -19975,6 +19987,7 @@ async fn run_node_actor_inner(
                             fatal_error = Some(error);
                             break;
                         }
+                        event_route_cache.confirm_preferred_blob(server_receipt.mission_peer.zip(server_receipt.blob_stream.confirmed_publication));
                         receipt.contacts += 1;
                         node_stdout!(
                             "CONTACT direction=in carrier_peer={} mission_peer={} rounds={} control_offered={} control_fetched={} control_retained={} control_duplicates={} control_activated={} control_remaining={} offered={} fetched={} inserted={} duplicates={} remaining={} deferred_event_lanes={} mutable_remaining={} deferred_mutable_lanes={} blob_ranges_fetched={} blob_bytes_fetched={} blob_remaining={} blob_deferred={} blob_stream_sent_bytes={} blob_stream_received_bytes={} blob_stream_resumed_bytes={} blob_stream_checkpoints={} blob_stream_partitions={} blob_stream_pipeline={} bridge_offered={} bridge_applied={} bridge_delivered={} bridge_remaining={} handshake_frames={} handshake_bytes={} protected_frames={} protected_bytes={} event_uni_turns_sent={} event_uni_turns_received={} event_pages_sent={} event_pages_received={} event_page_entries_sent={} event_page_entries_received={} event_page_bytes_sent={} event_page_bytes_received={} event_page_inserts={} event_page_duplicates={} event_page_unscheduled={} receiptful_event_offers={} transfer_profiles={} transfer_profile_digest={} carrier_path={} carrier_path_transitions={} carrier_path_transitions_saturated={} path_observation=not-authorization mission_auth=hybrid-pq semantics=source-authenticated-event reconciliation_classes={} controls=source-authenticated-flash content_admission=capability-gated status={}",
@@ -20153,6 +20166,7 @@ async fn run_node_actor_inner(
                             fatal_error = Some(error);
                             break;
                         }
+                        event_route_cache.confirm_preferred_blob(peer_receipt.mission_peer.zip(peer_receipt.blob_stream.confirmed_publication));
                         receipt.contacts += 1;
                         node_stdout!(
                             "CONTACT direction=out carrier_peer={} mission_peer={} locator={} rounds={} control_offered={} control_fetched={} control_retained={} control_duplicates={} control_activated={} control_remaining={} offered={} fetched={} inserted={} duplicates={} remaining={} deferred_event_lanes={} mutable_remaining={} deferred_mutable_lanes={} blob_ranges_fetched={} blob_bytes_fetched={} blob_remaining={} blob_deferred={} blob_stream_sent_bytes={} blob_stream_received_bytes={} blob_stream_resumed_bytes={} blob_stream_checkpoints={} blob_stream_partitions={} blob_stream_pipeline={} bridge_offered={} bridge_applied={} bridge_delivered={} bridge_remaining={} handshake_frames={} handshake_bytes={} protected_frames={} protected_bytes={} event_uni_turns_sent={} event_uni_turns_received={} event_pages_sent={} event_pages_received={} event_page_entries_sent={} event_page_entries_received={} event_page_bytes_sent={} event_page_bytes_received={} event_page_inserts={} event_page_duplicates={} event_page_unscheduled={} receiptful_event_offers={} transfer_profiles={} transfer_profile_digest={} carrier_path={} carrier_path_transitions={} carrier_path_transitions_saturated={} path_observation=not-authorization mission_auth=hybrid-pq semantics=source-authenticated-event reconciliation_classes={} controls=source-authenticated-flash content_admission=capability-gated status={}",
@@ -27196,7 +27210,7 @@ fn next_canonical_blob_publication(
         .try_with(|cache| cache.inner.read().ok()?.preferred_blob)
         .ok()
         .flatten();
-    if let Some((target, transfer)) = preferred
+    if let Some((target, _, transfer)) = preferred
         && target == peer
         && let Some(index) = publications
             .iter()
@@ -27422,13 +27436,6 @@ fn complete_profile5_blob_send(
     )?;
     guard.check(store)?;
     receipt.blob_stream.confirmed_publication = Some(prepared.source.publication_id());
-    _ = CONTACT_EVENT_ROUTE_CACHE.try_with(|cache| {
-        if let Ok(mut inner) = cache.inner.write()
-            && inner.preferred_blob == Some((prepared.peer, prepared.source.publication()))
-        {
-            inner.preferred_blob = None;
-        }
-    });
     Ok(())
 }
 
@@ -41365,6 +41372,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn profile5_preference_survives_lost_contact_finish() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fixture = LiveMutableConvergenceFixture::new("preferred-blob-retry");
+        let sender = fixture.start_peerless(MutableFixtureSide::Left).await;
+        let receiver = fixture.start_peerless(MutableFixtureSide::Right).await;
+        let peer = receiver.selected_blobs().identity();
+        let local = sender.selected_blobs().identity();
+        let interest = crate::application::BlobReceiveInterest::new(
+            fixture.topic.clone(),
+            fixture.scope.clone(),
+        );
+        receiver
+            .selected_blobs()
+            .replace_blob_receive_interests(vec![interest])
+            .await
+            .unwrap();
+        let publish = async |key: &[u8]| {
+            let path = fixture.root.join("payload");
+            fs::write(&path, key).unwrap();
+            sender
+                .selected_blobs()
+                .publish(
+                    live_blob_request(key, &fixture.topic, &fixture.scope),
+                    File::open(path).unwrap(),
+                )
+                .await
+                .unwrap()
+                .publication_id
+                .unwrap()
+        };
+        let other = publish(b"other").await;
+        let target = publish(b"target").await;
+        sender
+            .prefer_blob_publication(Some((peer, target)))
+            .unwrap();
+
+        let contact = |stream| {
+            Arc::new(
+                BleL2capContact::new(
+                    stream,
+                    TransientLocator::new(b"peer".to_vec()).unwrap(),
+                    64 * 1024,
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            ) as Arc<dyn OrderedContact>
+        };
+        for attempt in 0..3 {
+            let (left, right) = duplex(4096);
+            let right = if attempt == 0 {
+                // Lose the outer FINISH_ACK after the receiver has committed the file.
+                let (relay, socket) = duplex(4096);
+                let (mut requests, mut downstream) = tokio::io::split(right);
+                let (mut replies, mut upstream) = tokio::io::split(relay);
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut requests, &mut upstream).await;
+                });
+                tokio::spawn(async move {
+                    loop {
+                        let tag = replies.read_u8().await.unwrap();
+                        let len = replies.read_u32().await.unwrap();
+                        let mut body = vec![0; len as usize];
+                        replies.read_exact(&mut body).await.unwrap();
+                        const FINISH_ACK: u8 = 5;
+                        if tag == FINISH_ACK && body == [0] {
+                            downstream.shutdown().await.unwrap();
+                            break;
+                        }
+                        downstream.write_u8(tag).await.unwrap();
+                        downstream.write_u32(len).await.unwrap();
+                        downstream.write_all(&body).await.unwrap();
+                    }
+                });
+                socket
+            } else {
+                right
+            };
+            let a = contact(left);
+            let b = contact(right);
+            let send = sender.ordered_event_contacts();
+            let receive = receiver.ordered_event_contacts();
+            let (sent, received) = tokio::join!(
+                send.run(
+                    OrderedEventContactRole::Initiator,
+                    a.clone(),
+                    MissionPeerExpectation::new(a.peer_evidence(), peer)
+                ),
+                receive.run(
+                    OrderedEventContactRole::Responder,
+                    b.clone(),
+                    MissionPeerExpectation::new(b.peer_evidence(), local)
+                )
+            );
+            let received = received.unwrap().blob_stream;
+            if attempt == 0 {
+                assert!(sent.is_err());
+                assert!(received.received_bytes > 0);
+                assert!(
+                    receiver
+                        .prefer_blob_publication(Some((local, target)))
+                        .is_err()
+                );
+            } else {
+                let sent = sent.unwrap().blob_stream;
+                let retry = attempt == 1;
+                assert_eq!(
+                    sent.confirmed_publication,
+                    Some(if retry { target } else { other })
+                );
+                assert_eq!(sent.sent_bytes == 0, retry);
+            }
+        }
+        sender.shutdown().await.unwrap();
+        receiver.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn ordered_btle_profile5_transfers_one_native_blob() {
         let test_root = root("ordered-btle-profile5-native-blob");
         let source_root = test_root.join("source");
@@ -41400,12 +41525,9 @@ mod tests {
             &plaintext,
             None,
         );
-        let cache = test_event_route_cache(&source_store, &source.credentials);
-        cache.inner.write().unwrap().preferred_blob =
-            Some((receiver.credentials.identity(), publication));
         let (source_receipt, receiver_receipt) = timeout(
             Duration::from_secs(30),
-            ordered_test_event_contact_pair_with_durable_work(
+            ordered_test_event_contact_pair(
                 Arc::clone(&source_store),
                 source.credentials.clone(),
                 source.identity,
@@ -41413,29 +41535,16 @@ mod tests {
                 receiver.credentials.clone(),
                 receiver.identity,
                 0xb4,
-                EventEmissionPolicy::Normal,
-                0,
-                None,
-                None,
-                Some(cache.clone()),
-                None,
             ),
         )
         .await
         .expect("BTLE Blob contact deadline");
 
-        assert_eq!(cache.inner.read().unwrap().preferred_blob, None);
-        let stored = source_store.get_blob(publication).unwrap().unwrap();
-        let verified = source_verifier
-            .verify_blob_stream_publication_source(&stored.sealed)
+        let id = source_receipt
+            .receipt
+            .blob_stream
+            .confirmed_publication
             .unwrap();
-        let id = BlobStreamPublicationId::from_core(
-            verified.publication().publication().open().stream_id(),
-        );
-        assert_eq!(
-            source_receipt.receipt.blob_stream.confirmed_publication,
-            Some(id)
-        );
         assert_eq!(
             receiver_receipt.receipt.blob_stream.confirmed_publication,
             Some(id)
@@ -53933,6 +54042,13 @@ mod tests {
             )),
         )
         .await;
+        source_running
+            .prefer_blob_publication(Some((
+                receiver_mission.identity,
+                published.publication_id.unwrap(),
+            )))
+            .unwrap();
+        let source_cache = source_running.route_cache.upgrade().unwrap();
         let receiver_blobs = receiver_running.selected_blobs();
         let read = BlobReadRequest {
             id: published.id,
@@ -53993,7 +54109,10 @@ mod tests {
                     .status()
                     .await
                     .expect("receiver contact status");
-                if source.authenticated_contacts > 0 && receiver.authenticated_contacts > 0 {
+                if source.authenticated_contacts > 0
+                    && receiver.authenticated_contacts > 0
+                    && source_cache.inner.read().unwrap().preferred_blob.is_none()
+                {
                     assert_eq!(source.failed_contact_attempts, 0);
                     assert_eq!(receiver.failed_contact_attempts, 0);
                     break;
