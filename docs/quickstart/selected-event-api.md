@@ -17,7 +17,7 @@ stopped `SelectedEventNode` and `SelectedControlAdmin` accept protected
 artifacts or exact opaque secret references. Caller-provided Rust `NodeConfig`
 construction now accepts the same sources, and a running authority exposes the
 typed `SelectedControlHandle`; those bounded Rust-only seams are documented
-below. Linux semantic-v3-format finite Event TTL is documented in the
+below. For Event expiry on Linux and Android, see the
 [selected custody quickstart](selected-custody-api.md).
 
 With semantic v7, exact durable, finite-TTL, tombstone, route-only, mixed, and
@@ -327,9 +327,9 @@ for applications that own their own durable protocol state.
 
 Topics and scopes remain subject to current mission policy; tombstones have an
 empty payload. Priority still controls bounded transmission order and custody
-pressure. `Intent::ttl_ms` optionally chooses a positive
-source-authenticated finite TTL on Linux; query, poll, and gap exposure withhold
-an Event at the exact expiry boundary. See [Selected Event custody and
+pressure. On Linux and Android, set `Intent::ttl_ms` to a positive value for
+a source-authenticated lifetime. At expiry, the node excludes the Event from
+queries, polls, and gap results. See [Selected Event custody and
 constrained operation](selected-custody-api.md) for configuration, clock,
 receive-only, quota, compatibility, and claim boundaries. State, Record, and
 Blob remain outside this custody path, so generic cross-class priority eviction

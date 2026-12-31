@@ -1,8 +1,7 @@
 //! Public selected-custody API example.
 //!
-//! Finite TTL requires Linux's suspend-inclusive boot clock. On other
-//! platforms this example prints an explicit marker and publishes the same
-//! Event durably so the rest of the lifecycle remains runnable.
+//! On Linux and Android, the example requests a 60-second lifetime.
+//! This requires a valid kernel boot ID. Other platforms use durable Events.
 
 use std::{env, error::Error, net::SocketAddr, path::PathBuf, time::Duration};
 
@@ -82,7 +81,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     journal
         .recover(&mut numbered::Backend::Live(&events))
         .await?;
-    let (options, ttl_status) = if cfg!(target_os = "linux") {
+    let (options, ttl_status) = if cfg!(any(target_os = "linux", target_os = "android")) {
         (
             EventPublishOptions::finite_ttl_ms(60_000)?,
             "finite_ttl_ms=60000",

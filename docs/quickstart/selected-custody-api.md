@@ -50,9 +50,10 @@ runs, omit the flag and retain the same state directory and journal. Recovery
 precedes publication; failed or uncertain work retains its full intent. A
 completed run advances the numbered sequence without adding a client identity.
 
-On Linux, the output reports `finite_ttl_ms=60000` and
-`authenticated_ttl_ms=Some(60000)`. On other platforms the example states the
-contract explicitly and uses a durable fallback:
+On Linux and Android with a valid boot ID, the example reports
+`finite_ttl_ms=60000` and `authenticated_ttl_ms=Some(60000)`. If the runtime
+cannot validate the boot ID, publication fails. On other platforms, the
+example publishes a durable Event and reports the fallback.
 
 ```text
 CUSTODY_APPLICATION finite_ttl=unsupported_on_this_platform,durable_fallback=true id=<64 hex characters> inserted=true authenticated_ttl_ms=None initial_policy=AtLeast(Priority) initial_revision=<n> updated_policy=Normal updated_revision=<n> observed_revision=<n> events=<n>
@@ -140,11 +141,10 @@ source authenticated; forwarding cannot reset age or extend lifetime. Exact
 numbered replay returns the immutable receipt with content availability even
 after retirement, until application acknowledgement compacts that result.
 
-Finite custody is enabled only on Linux, where the selected runtime uses the
-suspend-inclusive boot clock. Other targets continue to support durable
-semantic-v3/v4/v5 custody, but finite publication fails closed until a suitable
-suspend-inclusive clock and restart contract are integrated. This is not a
-wall-clock timestamp protocol.
+Linux and Android use a boot clock that includes time spent in suspend.
+Finite custody requires a valid boot ID from `/proc/sys/kernel/random/boot_id`.
+If the runtime cannot read or validate the ID, it rejects finite publication.
+Durable publication remains available on all supported platforms.
 
 ## Understand age and expiry
 
