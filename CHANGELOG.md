@@ -22,6 +22,7 @@ compatibility matrix format.
 - Add `asterctl mission list` to show the loaded mission.
 - Add `asteradm node inspect` to show existing node database statistics
 - Add `asteradm mission issue` to create fresh node bundles with explicit grants and UUID serials, saved to `./<LABEL>.bundle` by default.
+- Let embedded applications request and read remote Blob progress through the node SDK.
 - Carry existing Profile 5 Blob transfers and incremental Event turns on one
   Linux BTLE CoC after mission authentication. Selection is internal and automatic. Blob and
   Event commands, RPCs, status, checkpoints, and resume semantics do not

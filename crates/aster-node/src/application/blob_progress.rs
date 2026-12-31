@@ -1,6 +1,8 @@
+//! Remote Blob progress over ordinary, expiring Events.
+
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
-use aster_node::application::{
+use crate::application::{
     BlobPublicationInspectionRequest, BlobPublicationPhase, BlobStreamPublicationId,
     CommittedEventContent, EventClientId, EventId, EventOperationSequence, EventPublicationSession,
     EventPublishOptions, EventQuery, NumberedEventPublishRequest, Priority, Scope,
@@ -13,24 +15,22 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 
-use crate::config::BlobProgressConfig;
-
+mod config;
 mod message;
 mod view;
 
+pub use config::BlobProgressConfig;
+pub use message::{PROGRESS_TOPIC, ProgressReason, ProgressState};
+pub use view::{ReporterSummary, ReporterView};
+
 #[cfg(test)]
-pub(crate) use message::ProgressRequest;
-pub(crate) use message::{
-    DEFAULT_INTERVAL_MS, DEFAULT_MAXIMUM_ACTIVE_REQUESTS, DEFAULT_MAXIMUM_LEASE_MS,
-    MAX_INTERVAL_MS, MAX_LEASE_MS, MAXIMUM_ACTIVE_REQUESTS, MIN_INTERVAL_MS, MIN_LEASE_MS,
-    PROGRESS_TOPIC, ProgressMessage, ProgressReason, ProgressReport, ProgressState,
-    decode_progress_message, encode_progress_report, encode_progress_request, report_logical_key,
-    request_logical_key,
+use message::ProgressRequest;
+use message::{
+    MAX_PROGRESS_MESSAGE_BYTES, MIN_LEASE_MS, ProgressMessage, ProgressReport,
+    decode_progress_message, encode_progress_report, encode_progress_request,
+    report_for_inspection, report_logical_key, request_logical_key, validate_interval,
 };
-use message::{MAX_PROGRESS_MESSAGE_BYTES, report_for_inspection, validate_interval};
-#[cfg(test)]
-pub(crate) use view::ReporterView;
-pub(crate) use view::{ReporterCollection, ReporterSummary};
+use view::ReporterCollection;
 
 const PROGRESS_CLIENT_ID: &[u8] = b"aster.blob-progress.v1";
 
@@ -52,29 +52,29 @@ impl PublicationSelector {
 }
 
 #[derive(Clone)]
-pub(crate) struct BlobProgressHandle {
+pub struct BlobProgressHandle {
     core: Arc<ProgressCore>,
 }
 
-pub(crate) struct RunningBlobProgress {
+pub struct RunningBlobProgress {
     handle: BlobProgressHandle,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BlobProgressUnavailable;
+struct BlobProgressUnavailable;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProgressRequestError {
+pub enum ProgressRequestError {
     WrongSourceAgent,
     Busy,
     Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ProgressRequestAcceptance {
-    pub(crate) effective_ttl_ms: u64,
+pub struct ProgressRequestAcceptance {
+    pub effective_ttl_ms: u64,
 }
 
 struct ProgressCore {
@@ -220,11 +220,12 @@ impl EventWriter {
 }
 
 impl BlobProgressHandle {
-    pub(crate) fn identity(&self) -> [u8; 32] {
+    fn identity(&self) -> [u8; 32] {
         self.core.events.identity()
     }
 
-    pub(crate) async fn request(
+    /// Publish a progress request for a local Blob. Zero selects the default interval.
+    pub async fn request(
         &self,
         publication_id: BlobStreamPublicationId,
         topic: Topic,
@@ -307,7 +308,8 @@ impl BlobProgressHandle {
         })
     }
 
-    pub(crate) async fn summary(
+    /// Read the latest validated reports for this publication without sending an Event.
+    pub async fn summary(
         &self,
         publication_id: BlobStreamPublicationId,
         topic: Topic,
@@ -409,11 +411,11 @@ where
 }
 
 impl RunningBlobProgress {
-    pub(crate) fn handle(&self) -> BlobProgressHandle {
+    pub fn handle(&self) -> BlobProgressHandle {
         self.handle.clone()
     }
 
-    pub(crate) async fn shutdown(self) {
+    pub async fn shutdown(self) {
         self.handle.core.request_permit.close();
         let _ = self.stop.send(true);
         let _ = self.task.await;
@@ -424,7 +426,11 @@ impl RunningBlobProgress {
     }
 }
 
-pub(crate) fn spawn_progress(
+/// Start one progress worker per running node and share its handle.
+/// Use Event and Blob handles from the same node. Both peers need a grant and
+/// subscription for [`PROGRESS_TOPIC`] in the Blob scope.
+/// Call [`RunningBlobProgress::shutdown`] before stopping the node.
+pub fn spawn_progress(
     events: SelectedEventHandle,
     blobs: SelectedBlobHandle,
     config: BlobProgressConfig,
@@ -817,7 +823,7 @@ fn effective_request_life(
     (life >= MIN_LEASE_MS).then_some(life)
 }
 
-fn valid_event_life(event: &aster_node::application::EventItem, maximum: u64) -> bool {
+fn valid_event_life(event: &crate::application::EventItem, maximum: u64) -> bool {
     match (event.ttl_ms, event.remaining_life_ms) {
         (Some(ttl), Some(remaining)) => {
             (MIN_LEASE_MS..=maximum).contains(&ttl) && remaining > 0 && remaining <= ttl
@@ -834,5 +840,4 @@ fn remaining_ms(deadline: Instant, now: Instant) -> Option<u64> {
 }
 
 #[cfg(test)]
-#[path = "blob_progress_tests.rs"]
 mod tests;

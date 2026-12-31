@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use aster_node::application::{BlobStreamPublicationId, EventId, Scope, Topic};
+use crate::application::{BlobStreamPublicationId, EventId, Scope, Topic};
 use tokio::{
     sync::{Mutex, Semaphore, oneshot},
     task::JoinHandle,
